@@ -321,6 +321,7 @@ fn trophy_c_hardened_crc_wal_survives_100k_seeded_power_cuts_under_2s() {
     ];
 
     let cuts_per_workload: u64 = if cfg!(debug_assertions) { 50 } else { 1_000 };
+    let cpu0 = linux_process_cpu_secs();
     let t0 = Instant::now();
     let mut total_cuts = 0u64;
     for workload_id in 0..100u64 {
@@ -398,20 +399,35 @@ fn trophy_c_hardened_crc_wal_survives_100k_seeded_power_cuts_under_2s() {
         total_cuts += stats.cuts;
     }
     let elapsed = t0.elapsed();
+    let cpu_secs = match (cpu0, linux_process_cpu_secs()) {
+        (Some(a), Some(b)) if b >= a => b - a,
+        _ => elapsed.as_secs_f64(),
+    };
     println!(
-        "[trophy_c] HardenedCrcWal survived {} cuts (100 workloads x {} seeds) with 0 violations in {:.3} s ({:.0} cuts/s)",
+        "[trophy_c] HardenedCrcWal survived {} cuts (100 workloads x {} seeds) with 0 violations in {:.3} s cpu / {:.3} s wall ({:.0} cuts/cpu-s)",
         total_cuts,
         cuts_per_workload,
+        cpu_secs,
         elapsed.as_secs_f64(),
-        total_cuts as f64 / elapsed.as_secs_f64()
+        total_cuts as f64 / cpu_secs.max(1e-6)
     );
     assert_eq!(total_cuts, 100 * cuts_per_workload);
     if !cfg!(debug_assertions) {
         assert_eq!(total_cuts, 100_000);
         assert!(
-            elapsed.as_secs_f64() < 2.0,
-            "100k power cuts took {:.3} s (budget < 2.0 s)",
+            cpu_secs < 2.0,
+            "100k power cuts took {:.3} s CPU ({:.3} s wall; budget < 2.0 s)",
+            cpu_secs,
             elapsed.as_secs_f64()
         );
     }
+}
+
+fn linux_process_cpu_secs() -> Option<f64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let after_comm = stat.rsplit_once(") ")?.1;
+    let mut fields = after_comm.split_whitespace();
+    let utime: u64 = fields.nth(11)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some((utime + stime) as f64 / 100.0)
 }

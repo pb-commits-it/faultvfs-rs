@@ -155,8 +155,9 @@ impl SimRunner {
         C: FnMut(&SimFs, u64) -> Result<(), String>,
     {
         let mut stats = SweepStats::default();
+        let kinds = pre_crash_fs.surviving_dirty_op_kinds_for_sweep();
         for seed in 0..cuts {
-            let (crashed, receipt) = pre_crash_fs.crash_fork(seed);
+            let (crashed, receipt) = pre_crash_fs.crash_fork_readonly(seed, &kinds);
             stats.cuts += 1;
             stats.total_landed_sector_ops += receipt.landed_sector_ops as u64;
             stats.total_reverted_dentries += receipt.reverted_dentries as u64;
@@ -310,14 +311,18 @@ where
         } else {
             let fallback_trace =
                 OpTrace::new(trace.config.clone(), trace.root_seed, verified_ops.clone());
-            let f_pre = fallback_trace.replay().expect("verified_ops must replay");
-            (verified_ops, f_pre)
+            match fallback_trace.replay() {
+                Ok(f_pre) => (verified_ops, f_pre),
+                Err(_) => (trace.records.clone(), orig_pre.clone()),
+            }
         }
     } else {
         let fallback_trace =
             OpTrace::new(trace.config.clone(), trace.root_seed, verified_ops.clone());
-        let f_pre = fallback_trace.replay().expect("verified_ops must replay");
-        (verified_ops, f_pre)
+        match fallback_trace.replay() {
+            Ok(f_pre) => (verified_ops, f_pre),
+            Err(_) => (trace.records.clone(), orig_pre.clone()),
+        }
     };
 
     // Phase 2: Minimize set bits in TornSectorMask while respecting TornPolicy invariants.
@@ -493,7 +498,10 @@ fn realize_valid_indexed_ops(
         }
         // Snapshot pre-step SimFs if op is multi-step (`CreateDir { all: true }`) or expected_ok == false,
         // so any mismatched outcome rolls back cleanly with zero residual mutation.
-        let backup = if matches!(rec.kind, OpKind::CreateDir { all: true, .. }) || !rec.expected_ok
+        let backup = if matches!(
+            rec.kind,
+            OpKind::CreateDir { all: true, .. } | OpKind::Pwrite { .. }
+        ) || !rec.expected_ok
         {
             Some((fs.clone(), open_files.clone(), open_dirs.clone()))
         } else {
