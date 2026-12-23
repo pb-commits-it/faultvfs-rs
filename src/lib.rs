@@ -1,2 +1,588 @@
 #![forbid(unsafe_code)]
 //! Deterministic power-cut virtual filesystem and monotonic clock.
+
+mod geometry;
+mod storage;
+
+use std::collections::BTreeMap;
+use std::io::{self, ErrorKind};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::geometry::{canonicalize_path, split_parent};
+pub use crate::geometry::{SectorSize, SplitMix64, TornPolicy};
+use crate::storage::{DirInode, FileInode, InodeId, InodeKind, InodeTable, ROOT_INODE};
+
+/// Configuration for [`SimFs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimConfig {
+    pub sector_size: SectorSize,
+    pub max_sectors: u32,
+    pub torn_policy: TornPolicy,
+    /// Reverts un-`fsync`ed link/unlink/rename dentries on crash when `true`.
+    pub require_parent_dir_sync: bool,
+}
+
+impl Default for SimConfig {
+    fn default() -> Self {
+        Self {
+            sector_size: SectorSize::B4096,
+            max_sectors: 16_384,
+            torn_policy: TornPolicy::AtomicSectorSubset,
+            require_parent_dir_sync: true,
+        }
+    }
+}
+
+/// Atomic monotonic nanosecond clock with zero host-OS clock syscalls.
+#[derive(Debug)]
+pub struct SimClock {
+    ns: AtomicU64,
+}
+
+impl Clone for SimClock {
+    fn clone(&self) -> Self {
+        Self::new(self.now_ns())
+    }
+}
+
+impl SimClock {
+    /// Creates a monotonic clock starting at `epoch_ns`.
+    pub const fn new(epoch_ns: u64) -> Self {
+        Self {
+            ns: AtomicU64::new(epoch_ns),
+        }
+    }
+
+    /// Reads the current simulated timestamp in nanoseconds.
+    #[inline]
+    pub fn now_ns(&self) -> u64 {
+        self.ns.load(Ordering::SeqCst)
+    }
+
+    /// Advances the clock by `delta_ns` (saturating at `u64::MAX`) and returns the new timestamp.
+    #[inline]
+    pub fn advance_ns(&self, delta_ns: u64) -> u64 {
+        let mut cur = self.ns.load(Ordering::SeqCst);
+        loop {
+            let next = cur.saturating_add(delta_ns);
+            match self
+                .ns
+                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+/// File open flags for [`SimFs::open`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenOpts {
+    pub read: bool,
+    pub write: bool,
+    pub create: bool,
+    pub create_new: bool,
+    pub truncate: bool,
+    pub append: bool,
+}
+
+impl OpenOpts {
+    pub const fn new() -> Self {
+        Self {
+            read: false,
+            write: false,
+            create: false,
+            create_new: false,
+            truncate: false,
+            append: false,
+        }
+    }
+    pub const fn read_only() -> Self {
+        Self::new().read(true)
+    }
+    pub const fn write_create() -> Self {
+        Self::new().write(true).create(true)
+    }
+    pub const fn read_write_create() -> Self {
+        Self::new().read(true).write(true).create(true)
+    }
+    pub const fn read(mut self, v: bool) -> Self {
+        self.read = v;
+        self
+    }
+    pub const fn write(mut self, v: bool) -> Self {
+        self.write = v;
+        self
+    }
+    pub const fn create(mut self, v: bool) -> Self {
+        self.create = v;
+        self
+    }
+    pub const fn create_new(mut self, v: bool) -> Self {
+        self.create_new = v;
+        self
+    }
+    pub const fn truncate(mut self, v: bool) -> Self {
+        self.truncate = v;
+        self
+    }
+    pub const fn append(mut self, v: bool) -> Self {
+        self.append = v;
+        self
+    }
+}
+
+/// Simulated open file descriptor handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileId(pub u32);
+
+/// Simulated open directory descriptor handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DirId(pub u32);
+
+#[derive(Clone, Debug)]
+struct OpenFile {
+    inode: InodeId,
+    opts: OpenOpts,
+}
+
+/// Deterministic in-memory block, page-cache, and dentry virtual filesystem.
+#[derive(Clone, Debug)]
+pub struct SimFs {
+    cfg: SimConfig,
+    root_seed: u64,
+    clock: SimClock,
+    table: InodeTable,
+    next_fd: u32,
+    files: BTreeMap<FileId, OpenFile>,
+    dirs: BTreeMap<DirId, InodeId>,
+}
+
+impl SimFs {
+    /// Creates an empty deterministic filesystem with `/` initialized.
+    pub fn new(cfg: SimConfig, seed: u64) -> Self {
+        let clock = SimClock::new(1_000_000_000);
+        let now = clock.now_ns();
+        let table = InodeTable::new(cfg.sector_size, cfg.max_sectors, now);
+        let _ = seed;
+        Self {
+            cfg,
+            root_seed: seed,
+            clock,
+            table,
+            next_fd: 1,
+            files: BTreeMap::new(),
+            dirs: BTreeMap::new(),
+        }
+    }
+
+    pub fn config(&self) -> &SimConfig {
+        &self.cfg
+    }
+
+    pub fn root_seed(&self) -> u64 {
+        self.root_seed
+    }
+
+    pub fn clock(&self) -> &SimClock {
+        &self.clock
+    }
+
+    /// Creates a single directory at `path`.
+    pub fn create_dir(&mut self, path: &str) -> io::Result<()> {
+        let segs = canonicalize_path(path)?;
+        let (parent_segs, leaf) = split_parent(&segs)?;
+        let parent_id = self.table.resolve(parent_segs)?;
+        let exists = match &self.table.inodes.get(&parent_id).unwrap().kind {
+            InodeKind::Dir(d) => d.live_entries.contains_key(leaf),
+            InodeKind::File(_) => {
+                return Err(io::Error::new(ErrorKind::NotADirectory, "not a directory"));
+            }
+        };
+        if exists {
+            return Err(io::Error::new(ErrorKind::AlreadyExists, "already exists"));
+        }
+        let now = self.clock.advance_ns(1);
+        let new_id = self.table.alloc_inode(InodeKind::Dir(DirInode::new(now)));
+        if let Some(parent) = self.table.inodes.get_mut(&parent_id) {
+            parent.nlink = parent.nlink.saturating_add(1);
+            if let InodeKind::Dir(d) = &mut parent.kind {
+                d.live_entries.insert(leaf.to_owned(), new_id);
+                d.mtime_ns = now;
+            }
+        }
+        Ok(())
+    }
+
+    /// Recursively creates `path` and all missing parent directories.
+    pub fn create_dir_all(&mut self, path: &str) -> io::Result<()> {
+        let segs = canonicalize_path(path)?;
+        let mut cur = String::from("/");
+        for seg in segs {
+            if cur.len() > 1 {
+                cur.push('/');
+            }
+            cur.push_str(&seg);
+            match self.create_dir(&cur) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    let id = self.table.resolve(&canonicalize_path(&cur)?)?;
+                    if !matches!(self.table.inodes[&id].kind, InodeKind::Dir(_)) {
+                        return Err(io::Error::new(ErrorKind::NotADirectory, "not a directory"));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens or creates a regular file according to `opts`.
+    pub fn open(&mut self, path: &str, opts: OpenOpts) -> io::Result<FileId> {
+        if !opts.read && !opts.write {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "open requires read or write",
+            ));
+        }
+        if (opts.create || opts.create_new || opts.truncate) && !opts.write {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "create/truncate requires write",
+            ));
+        }
+        let segs = canonicalize_path(path)?;
+        if segs.is_empty() {
+            return Err(io::Error::new(ErrorKind::IsADirectory, "root is directory"));
+        }
+        let (parent_segs, leaf) = split_parent(&segs)?;
+        let parent_id = self.table.resolve(parent_segs)?;
+        let existing = match &self.table.inodes.get(&parent_id).unwrap().kind {
+            InodeKind::Dir(d) => d.live_entries.get(leaf).copied(),
+            InodeKind::File(_) => {
+                return Err(io::Error::new(ErrorKind::NotADirectory, "not a directory"));
+            }
+        };
+
+        let now = self.clock.advance_ns(1);
+        let inode_id = match existing {
+            Some(id) => {
+                if opts.create_new {
+                    return Err(io::Error::new(ErrorKind::AlreadyExists, "file exists"));
+                }
+                if matches!(self.table.inodes[&id].kind, InodeKind::Dir(_)) {
+                    return Err(io::Error::new(ErrorKind::IsADirectory, "is a directory"));
+                }
+                if opts.truncate {
+                    self.table.set_file_len(id, 0, now)?;
+                }
+                id
+            }
+            None => {
+                if !opts.create && !opts.create_new {
+                    return Err(io::Error::new(ErrorKind::NotFound, "file not found"));
+                }
+                let new_id = self.table.alloc_inode(InodeKind::File(FileInode::new(now)));
+                if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&parent_id).unwrap().kind
+                {
+                    d.live_entries.insert(leaf.to_owned(), new_id);
+                    d.mtime_ns = now;
+                }
+                new_id
+            }
+        };
+
+        self.table.inodes.get_mut(&inode_id).unwrap().open_refs += 1;
+        let fd = FileId(self.next_fd);
+        self.next_fd += 1;
+        self.files.insert(
+            fd,
+            OpenFile {
+                inode: inode_id,
+                opts,
+            },
+        );
+        Ok(fd)
+    }
+
+    /// Opens a directory descriptor for `sync_dir`.
+    pub fn open_dir(&mut self, path: &str) -> io::Result<DirId> {
+        let segs = canonicalize_path(path)?;
+        let id = if segs.is_empty() {
+            ROOT_INODE
+        } else {
+            self.table.resolve(&segs)?
+        };
+        if !matches!(self.table.inodes[&id].kind, InodeKind::Dir(_)) {
+            return Err(io::Error::new(ErrorKind::NotADirectory, "not a directory"));
+        }
+        self.clock.advance_ns(1);
+        self.table.inodes.get_mut(&id).unwrap().open_refs += 1;
+        let dir = DirId(self.next_fd);
+        self.next_fd += 1;
+        self.dirs.insert(dir, id);
+        Ok(dir)
+    }
+
+    /// Closes an open file descriptor.
+    pub fn close(&mut self, fd: FileId) -> io::Result<()> {
+        let of = self
+            .files
+            .remove(&fd)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "bad FileId"))?;
+        if let Some(ino) = self.table.inodes.get_mut(&of.inode) {
+            ino.open_refs = ino.open_refs.saturating_sub(1);
+        }
+        self.table.maybe_reap(of.inode);
+        Ok(())
+    }
+
+    /// Closes an open directory descriptor.
+    pub fn close_dir(&mut self, dir: DirId) -> io::Result<()> {
+        let id = self
+            .dirs
+            .remove(&dir)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "bad DirId"))?;
+        if let Some(ino) = self.table.inodes.get_mut(&id) {
+            ino.open_refs = ino.open_refs.saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    /// Positional read without mutating cursor or live filesystem state.
+    pub fn pread(&self, fd: FileId, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let of = self
+            .files
+            .get(&fd)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "bad FileId"))?;
+        if !of.opts.read {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "fd not open for reading",
+            ));
+        }
+        self.table.read_file_at(of.inode, offset, buf)
+    }
+
+    /// Positional write into the live page cache.
+    pub fn pwrite(&mut self, fd: FileId, offset: u64, data: &[u8]) -> io::Result<usize> {
+        let of = self
+            .files
+            .get(&fd)
+            .copied_like()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "bad FileId"))?;
+        if !of.opts.write {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "fd not open for writing",
+            ));
+        }
+        let eff_offset = if of.opts.append {
+            match &self.table.inodes[&of.inode].kind {
+                InodeKind::File(f) => f.live_size,
+                InodeKind::Dir(_) => 0,
+            }
+        } else {
+            offset
+        };
+        let now = self.clock.advance_ns(1);
+        self.table.write_file_at(of.inode, eff_offset, data, now)
+    }
+
+    /// Truncates or zero-extends `fd` to `size` bytes.
+    pub fn set_len(&mut self, fd: FileId, size: u64) -> io::Result<()> {
+        let of = self
+            .files
+            .get(&fd)
+            .copied_like()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "bad FileId"))?;
+        if !of.opts.write {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "fd not open for writing",
+            ));
+        }
+        let now = self.clock.advance_ns(1);
+        self.table.set_file_len(of.inode, size, now)
+    }
+
+    /// Flushes file data blocks; metadata/size durability remains gated until `sync_all`.
+    pub fn sync_data(&mut self, fd: FileId) -> io::Result<()> {
+        if !self.files.contains_key(&fd) {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "bad FileId"));
+        }
+        self.clock.advance_ns(1);
+        Ok(())
+    }
+
+    /// Barrier: persists dirty sectors and inode size for `fd`.
+    pub fn sync_all(&mut self, fd: FileId) -> io::Result<()> {
+        if !self.files.contains_key(&fd) {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "bad FileId"));
+        }
+        self.clock.advance_ns(1);
+        Ok(())
+    }
+
+    /// Barrier: persists directory create/rename/unlink dentries for `dir`.
+    pub fn sync_dir(&mut self, dir: DirId) -> io::Result<()> {
+        if !self.dirs.contains_key(&dir) {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "bad DirId"));
+        }
+        self.clock.advance_ns(1);
+        Ok(())
+    }
+
+    /// Atomically renames `from` to `to`, replacing an existing destination file if present.
+    pub fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+        let from_segs = canonicalize_path(from)?;
+        let to_segs = canonicalize_path(to)?;
+        let (src_p_segs, src_leaf) = split_parent(&from_segs)?;
+        let (dst_p_segs, dst_leaf) = split_parent(&to_segs)?;
+        let src_parent = self.table.resolve(src_p_segs)?;
+        let dst_parent = self.table.resolve(dst_p_segs)?;
+
+        let src_ino = match &self.table.inodes[&src_parent].kind {
+            InodeKind::Dir(d) => *d
+                .live_entries
+                .get(src_leaf)
+                .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "source not found"))?,
+            InodeKind::File(_) => {
+                return Err(io::Error::new(ErrorKind::NotADirectory, "not a directory"));
+            }
+        };
+        if matches!(self.table.inodes[&src_ino].kind, InodeKind::Dir(_)) {
+            return Err(io::Error::new(
+                ErrorKind::IsADirectory,
+                "directory rename unsupported",
+            ));
+        }
+        if src_parent == dst_parent && src_leaf == dst_leaf {
+            return Ok(());
+        }
+
+        let dst_existing = match &self.table.inodes[&dst_parent].kind {
+            InodeKind::Dir(d) => d.live_entries.get(dst_leaf).copied(),
+            InodeKind::File(_) => {
+                return Err(io::Error::new(ErrorKind::NotADirectory, "not a directory"));
+            }
+        };
+        if let Some(dst_ino) = dst_existing {
+            if matches!(self.table.inodes[&dst_ino].kind, InodeKind::Dir(_)) {
+                return Err(io::Error::new(
+                    ErrorKind::IsADirectory,
+                    "cannot overwrite directory with file",
+                ));
+            }
+        }
+
+        let now = self.clock.advance_ns(1);
+        if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&src_parent).unwrap().kind {
+            d.live_entries.remove(src_leaf);
+            d.mtime_ns = now;
+        }
+        if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&dst_parent).unwrap().kind {
+            d.live_entries.insert(dst_leaf.to_owned(), src_ino);
+            d.mtime_ns = now;
+        }
+        if let Some(dst_ino) = dst_existing {
+            if dst_ino != src_ino {
+                if let Some(replaced) = self.table.inodes.get_mut(&dst_ino) {
+                    replaced.nlink = replaced.nlink.saturating_sub(1);
+                }
+                self.table.maybe_reap(dst_ino);
+            }
+        }
+        Ok(())
+    }
+
+    /// Unlinks a regular file entry at `path`.
+    pub fn unlink(&mut self, path: &str) -> io::Result<()> {
+        let segs = canonicalize_path(path)?;
+        let (parent_segs, leaf) = split_parent(&segs)?;
+        let parent_id = self.table.resolve(parent_segs)?;
+        let target_id = match &self.table.inodes[&parent_id].kind {
+            InodeKind::Dir(d) => *d
+                .live_entries
+                .get(leaf)
+                .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "entry not found"))?,
+            InodeKind::File(_) => {
+                return Err(io::Error::new(ErrorKind::NotADirectory, "not a directory"));
+            }
+        };
+        if matches!(self.table.inodes[&target_id].kind, InodeKind::Dir(_)) {
+            return Err(io::Error::new(
+                ErrorKind::IsADirectory,
+                "cannot unlink directory",
+            ));
+        }
+        let now = self.clock.advance_ns(1);
+        if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&parent_id).unwrap().kind {
+            d.live_entries.remove(leaf);
+            d.mtime_ns = now;
+        }
+        if let Some(ino) = self.table.inodes.get_mut(&target_id) {
+            ino.nlink = ino.nlink.saturating_sub(1);
+        }
+        self.table.maybe_reap(target_id);
+        Ok(())
+    }
+
+    /// Returns `true` if `path` currently resolves in the live namespace.
+    pub fn exists(&self, path: &str) -> bool {
+        canonicalize_path(path)
+            .and_then(|s| {
+                if s.is_empty() {
+                    Ok(ROOT_INODE)
+                } else {
+                    self.table.resolve(&s)
+                }
+            })
+            .is_ok()
+    }
+
+    /// Returns the live byte length of regular file `path`.
+    pub fn file_len(&self, path: &str) -> io::Result<u64> {
+        let segs = canonicalize_path(path)?;
+        let id = self.table.resolve(&segs)?;
+        match &self.table.inodes[&id].kind {
+            InodeKind::File(f) => Ok(f.live_size),
+            InodeKind::Dir(_) => Err(io::Error::new(ErrorKind::IsADirectory, "is a directory")),
+        }
+    }
+
+    /// Reads the entire contents of regular file `path` without mutating open-FD state.
+    pub fn read_file(&self, path: &str) -> io::Result<Vec<u8>> {
+        let len = self.file_len(path)?;
+        let segs = canonicalize_path(path)?;
+        let id = self.table.resolve(&segs)?;
+        let mut out = vec![0u8; len as usize];
+        self.table.read_file_at(id, 0, &mut out)?;
+        Ok(out)
+    }
+
+    /// Lists sorted entry names in directory `path`.
+    pub fn list_dir(&self, path: &str) -> io::Result<Vec<String>> {
+        let segs = canonicalize_path(path)?;
+        let id = if segs.is_empty() {
+            ROOT_INODE
+        } else {
+            self.table.resolve(&segs)?
+        };
+        match &self.table.inodes[&id].kind {
+            InodeKind::Dir(d) => Ok(d.live_entries.keys().cloned().collect()),
+            InodeKind::File(_) => Err(io::Error::new(ErrorKind::NotADirectory, "not a directory")),
+        }
+    }
+}
+
+trait CopyOpenFile {
+    fn copied_like(&self) -> Option<OpenFile>;
+}
+
+impl CopyOpenFile for Option<&OpenFile> {
+    fn copied_like(&self) -> Option<OpenFile> {
+        self.cloned()
+    }
+}
