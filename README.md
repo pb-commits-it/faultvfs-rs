@@ -2,7 +2,7 @@
 
 **Deterministic power-cut virtual filesystem, monotonic clock, and Zeller `ddmin` crash-trace minimizer for Rust storage engines.**
 
-`faultvfs` (`#![forbid(unsafe_code)]`, `0` mandatory runtime dependencies, MSRV `1.85`) models the gap between a live POSIX page cache and a physical `512 B` / `4096 B` block device across sudden power loss. Storage writers run deterministic workloads in memory, fork post-crash disk images at **412.8k cuts/s** wall (**263.2k** full WAL recoveries/CPU-s) on one CPU thread without mutating live pre-crash state, serialize self-contained `FVFS\x01` traces with Castagnoli CRC-32C integrity, and shrink 500-operation failures down to `3`–`5` operations and `1` dirty-sector bit in **`6.81 ms`**.
+`faultvfs` (`#![forbid(unsafe_code)]`, `0` mandatory runtime dependencies, MSRV `1.85`) models the gap between a live POSIX page cache and a physical `512 B` / `4096 B` block device across sudden power loss. Storage writers run deterministic workloads in memory, fork post-crash disk images at **1.49M cuts/s** wall (**370.4k** full WAL recoveries/CPU-s) on one CPU thread without mutating live pre-crash state, serialize self-contained `FVFS\x01` traces with Castagnoli CRC-32C integrity, and shrink 500-operation failures down to `3`–`5` operations and `1` dirty-sector bit in **`1.25 ms`**.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/faultvfs-plate-dark.svg">
@@ -68,22 +68,30 @@ assert!(min.ops.len() <= 5);
 
 ## Storage Trophy Case & Measured Performance
 
-Recorded on a single CPU thread (AMD Ryzen 7 9700X, 16-thread Linux host under shared load avg `61.4 -> 58.1`, `rustc 1.100.1`; GPU: not measured):
+Recorded on a single CPU thread (AMD Ryzen 7 9700X, 16-thread Linux host under load avg `7.38 -> 7.52`, `rustc 1.100.1`; GPU: not measured):
 
 | Workload / Benchmark | Configuration | Seeds Tested | Minimized Trace | Measured Result |
 |---|---|---:|---|---|
 | **`NaiveRenameKv`** | Fast-path `sync_all(tmp) + rename` skipping `sync_dir` (`1`-in-`5` commits) | `2` (`< 50`) | `30 -> 3` ops (`Open`, `Pwrite`, `Rename`) | Caught missing parent `sync_dir` dentry rollback |
 | **`ZeroTerminatedWal`** | Pre-allocated zero-extended WAL without frame checksum | `32` (`< 200`) | `19 -> 5` ops (`1` mask bit) | Caught silent zero-hole / out-of-order sector tear |
-| **`HardenedCrcWal`** | Sector-aligned `CRC-32C` + length + `sync_all` + `sync_dir` (`100` workloads x `1,000` seeds) | `100,000` | `0` failures | **`0` violations in `0.380 s` CPU / `1.542 s` wall** (`263,158` cuts/CPU-s; `64,851` cuts/wall-s) |
-| **`crash_fork` kernel** | Criterion `n = 100` samples (`1,200` iters, `512 B` sectors, wall-clock) | `1,000` / iter | — | **`2.4224 ms`** (`95% CI [2.2031, 2.6513] ms`, **`412.81k` cuts/s** wall) |
-| **`ddmin` trace shrink** | Criterion `n = 100` samples (`500` random ops -> `3` ops, per-`Pwrite` rollback) | `500` ops | `3` ops (`100%` replay-valid) | **`6.8108 ms`** (`6.81 ms`, `95% CI [6.4569, 7.1569] ms`) |
+| **`HardenedCrcWal`** | Sector-aligned `CRC-32C` + length + `sync_all` + `sync_dir` (`100` workloads x `1,000` seeds) | `100,000` | `0` failures | **`0` violations in `0.270 s` CPU / `0.269 s` wall** (`370,370` cuts/CPU-s; `371,747` cuts/wall-s) |
+| **`crash_fork` kernel** | Criterion `n = 100` samples (`10,000` iters, `512 B` sectors, wall-clock) | `1,000` / iter | — | **`672.63 us`** (`95% CI [663.13, 684.33] us`, **`1.487M` cuts/s** wall) |
+| **`ddmin` trace shrink** | Criterion `n = 100` samples (`500` random ops -> `3` ops, per-`Pwrite` rollback) | `500` ops | `3` ops (`100%` replay-valid) | **`1.2517 ms`** (`1.25 ms`, `95% CI [1.2125, 1.2999] ms`) |
 
-Reproduce from a clean checkout:
+## Verification
 
 ```bash
-cargo test --all-targets --all-features --locked
+./scripts/verify.sh && ./scripts/security.sh
+```
+
+- `./scripts/verify.sh` runs `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features --locked -- -D warnings`, `cargo test --all-targets --all-features --locked`, doc tests, and the release `trophy_case` 100,000-power-cut suite.
+- `./scripts/security.sh` installs SHA-256-pinned scanners and runs `gitleaks git`, `gitleaks dir`, `cargo-audit`, and `cargo-deny check advisories bans licenses sources`.
+
+Reproduce the benchmarks from a clean checkout:
+
+```bash
 cargo test --test trophy_case --release --locked -- --nocapture
-cargo bench --bench power_cuts -- --quick
+cargo bench --bench power_cuts --locked
 ```
 
 ---

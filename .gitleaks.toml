@@ -1,0 +1,11 @@
+title = "faultvfs-rs gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Exclude root-level gitignored toolchains and Cargo build outputs"
+paths = [
+  '''^\.toolchain/''',
+  '''^target/''',
+]
