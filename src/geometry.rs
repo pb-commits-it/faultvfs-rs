@@ -2,6 +2,7 @@ use std::io::{self, ErrorKind};
 
 /// Physical or logical atomic sector geometry simulated by [`crate::SimFs`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SectorSize {
     /// Legacy / sub-page NVMe 512-byte atomic sector.
     B512 = 512,
@@ -38,6 +39,7 @@ impl SectorSize {
 
 /// Power-cut writeback and sector-tearing model for un-`fsync`ed writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TornPolicy {
     /// Arbitrary bitmask of sectors in un-`fsync`ed writes land on disk.
     AtomicSectorSubset,
@@ -49,6 +51,7 @@ pub enum TornPolicy {
 
 /// Bitmask of pending un-`fsync`ed sector/metadata operations materialized during a power cut.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TornSectorMask {
     bits: Vec<bool>,
     corrupt_tail: Option<(usize, u8)>,

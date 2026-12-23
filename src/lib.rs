@@ -1,19 +1,25 @@
 #![forbid(unsafe_code)]
 //! Deterministic power-cut virtual filesystem and monotonic clock.
 
+mod fault;
 mod geometry;
 mod storage;
+mod trace;
 
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::fault::{normalize_rule_path, WriteFaultAction};
+pub use crate::fault::{FaultRule, FaultSchedule};
 use crate::geometry::{canonicalize_path, split_parent};
 pub use crate::geometry::{SectorSize, SplitMix64, TornPolicy, TornSectorMask};
 use crate::storage::{DirInode, FileInode, InodeId, InodeKind, InodeTable, ROOT_INODE};
+pub use crate::trace::{crc32c, Error, OpKind, OpRecord, OpTrace, MAX_TRACE_RECORDS};
 
 /// Summary receipt returned by [`SimFs::crash_fork`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CrashReceipt {
     pub crash_seed: u64,
     pub mask: TornSectorMask,
@@ -24,6 +30,7 @@ pub struct CrashReceipt {
 
 /// Configuration for [`SimFs`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SimConfig {
     pub sector_size: SectorSize,
     pub max_sectors: u32,
@@ -88,6 +95,7 @@ impl SimClock {
 
 /// File open flags for [`SimFs::open`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OpenOpts {
     pub read: bool,
     pub write: bool,
@@ -141,20 +149,46 @@ impl OpenOpts {
         self.append = v;
         self
     }
+
+    pub(crate) const fn to_bits(self) -> u64 {
+        (self.read as u64)
+            | ((self.write as u64) << 1)
+            | ((self.create as u64) << 2)
+            | ((self.create_new as u64) << 3)
+            | ((self.truncate as u64) << 4)
+            | ((self.append as u64) << 5)
+    }
+
+    pub(crate) const fn from_bits(bits: u64) -> Option<Self> {
+        if (bits & !0b11_1111) != 0 {
+            return None;
+        }
+        Some(Self {
+            read: (bits & 1) != 0,
+            write: (bits & 2) != 0,
+            create: (bits & 4) != 0,
+            create_new: (bits & 8) != 0,
+            truncate: (bits & 16) != 0,
+            append: (bits & 32) != 0,
+        })
+    }
 }
 
 /// Simulated open file descriptor handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FileId(pub u32);
 
 /// Simulated open directory descriptor handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DirId(pub u32);
 
 #[derive(Clone, Debug)]
 struct OpenFile {
     inode: InodeId,
     opts: OpenOpts,
+    canon_path: String,
 }
 
 /// Deterministic in-memory block, page-cache, and dentry virtual filesystem.
@@ -164,6 +198,8 @@ pub struct SimFs {
     root_seed: u64,
     clock: SimClock,
     table: InodeTable,
+    schedule: FaultSchedule,
+    records: Vec<OpRecord>,
     next_fd: u32,
     files: BTreeMap<FileId, OpenFile>,
     dirs: BTreeMap<DirId, InodeId>,
@@ -172,15 +208,20 @@ pub struct SimFs {
 impl SimFs {
     /// Creates an empty deterministic filesystem with `/` initialized.
     pub fn new(cfg: SimConfig, seed: u64) -> Self {
+        Self::new_untraced(cfg, seed)
+    }
+
+    pub(crate) fn new_untraced(cfg: SimConfig, seed: u64) -> Self {
         let clock = SimClock::new(1_000_000_000);
         let now = clock.now_ns();
         let table = InodeTable::new(cfg.sector_size, cfg.max_sectors, now);
-        let _ = seed;
         Self {
             cfg,
             root_seed: seed,
             clock,
             table,
+            schedule: FaultSchedule::new(),
+            records: Vec::new(),
             next_fd: 1,
             files: BTreeMap::new(),
             dirs: BTreeMap::new(),
@@ -199,8 +240,45 @@ impl SimFs {
         &self.clock
     }
 
+    /// Replaces the active deterministic [`FaultSchedule`] and records it in the op trace.
+    pub fn set_schedule(&mut self, schedule: FaultSchedule) {
+        self.records.push(OpRecord {
+            kind: OpKind::SetSchedule {
+                schedule: schedule.clone(),
+            },
+            expected_ok: true,
+        });
+        self.schedule = schedule;
+    }
+
+    /// Returns a structured snapshot of the recorded operation trace.
+    pub fn trace(&self) -> OpTrace {
+        OpTrace::new(self.cfg.clone(), self.root_seed, self.records.clone())
+    }
+
+    /// Encodes the recorded operation trace into `FVFS\x01` little-endian wire bytes.
+    pub fn export_trace_bytes(&self) -> Vec<u8> {
+        self.trace().encode()
+    }
+
+    pub(crate) fn push_trace_record(&mut self, rec: OpRecord) {
+        self.records.push(rec);
+    }
+
     /// Creates a single directory at `path`.
     pub fn create_dir(&mut self, path: &str) -> io::Result<()> {
+        let res = self.do_create_dir(path);
+        self.records.push(OpRecord {
+            kind: OpKind::CreateDir {
+                path: path.to_owned(),
+                all: false,
+            },
+            expected_ok: res.is_ok(),
+        });
+        res
+    }
+
+    fn do_create_dir(&mut self, path: &str) -> io::Result<()> {
         let segs = canonicalize_path(path)?;
         let (parent_segs, leaf) = split_parent(&segs)?;
         let parent_id = self.table.resolve(parent_segs)?;
@@ -229,6 +307,18 @@ impl SimFs {
 
     /// Recursively creates `path` and all missing parent directories.
     pub fn create_dir_all(&mut self, path: &str) -> io::Result<()> {
+        let res = self.do_create_dir_all(path);
+        self.records.push(OpRecord {
+            kind: OpKind::CreateDir {
+                path: path.to_owned(),
+                all: true,
+            },
+            expected_ok: res.is_ok(),
+        });
+        res
+    }
+
+    fn do_create_dir_all(&mut self, path: &str) -> io::Result<()> {
         let segs = canonicalize_path(path)?;
         let mut cur = String::from("/");
         for seg in segs {
@@ -236,7 +326,7 @@ impl SimFs {
                 cur.push('/');
             }
             cur.push_str(&seg);
-            match self.create_dir(&cur) {
+            match self.do_create_dir(&cur) {
                 Ok(()) => {}
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                     let id = self.table.resolve(&canonicalize_path(&cur)?)?;
@@ -252,6 +342,26 @@ impl SimFs {
 
     /// Opens or creates a regular file according to `opts`.
     pub fn open(&mut self, path: &str, opts: OpenOpts) -> io::Result<FileId> {
+        let candidate_fd = FileId(self.next_fd);
+        let res = self.do_open_with_fd(candidate_fd, path, opts);
+        let rec_fd = if res.is_ok() {
+            self.next_fd += 1;
+            candidate_fd
+        } else {
+            FileId(0)
+        };
+        self.records.push(OpRecord {
+            kind: OpKind::Open {
+                fd: rec_fd,
+                path: path.to_owned(),
+                opts,
+            },
+            expected_ok: res.is_ok(),
+        });
+        res
+    }
+
+    fn do_open_with_fd(&mut self, fd: FileId, path: &str, opts: OpenOpts) -> io::Result<FileId> {
         if !opts.read && !opts.write {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -307,14 +417,19 @@ impl SimFs {
             }
         };
 
+        if let Some(prev) = self.files.remove(&fd) {
+            if let Some(ino) = self.table.inodes.get_mut(&prev.inode) {
+                ino.open_refs = ino.open_refs.saturating_sub(1);
+            }
+            self.table.maybe_reap(prev.inode);
+        }
         self.table.inodes.get_mut(&inode_id).unwrap().open_refs += 1;
-        let fd = FileId(self.next_fd);
-        self.next_fd += 1;
         self.files.insert(
             fd,
             OpenFile {
                 inode: inode_id,
                 opts,
+                canon_path: format!("/{}", segs.join("/")),
             },
         );
         Ok(fd)
@@ -322,6 +437,25 @@ impl SimFs {
 
     /// Opens a directory descriptor for `sync_dir`.
     pub fn open_dir(&mut self, path: &str) -> io::Result<DirId> {
+        let candidate_dir = DirId(self.next_fd);
+        let res = self.do_open_dir_with_id(candidate_dir, path);
+        let rec_dir = if res.is_ok() {
+            self.next_fd += 1;
+            candidate_dir
+        } else {
+            DirId(0)
+        };
+        self.records.push(OpRecord {
+            kind: OpKind::OpenDir {
+                dir: rec_dir,
+                path: path.to_owned(),
+            },
+            expected_ok: res.is_ok(),
+        });
+        res
+    }
+
+    fn do_open_dir_with_id(&mut self, dir: DirId, path: &str) -> io::Result<DirId> {
         let segs = canonicalize_path(path)?;
         let id = if segs.is_empty() {
             ROOT_INODE
@@ -332,15 +466,27 @@ impl SimFs {
             return Err(io::Error::new(ErrorKind::NotADirectory, "not a directory"));
         }
         self.clock.advance_ns(1);
+        if let Some(prev_id) = self.dirs.remove(&dir) {
+            if let Some(ino) = self.table.inodes.get_mut(&prev_id) {
+                ino.open_refs = ino.open_refs.saturating_sub(1);
+            }
+        }
         self.table.inodes.get_mut(&id).unwrap().open_refs += 1;
-        let dir = DirId(self.next_fd);
-        self.next_fd += 1;
         self.dirs.insert(dir, id);
         Ok(dir)
     }
 
     /// Closes an open file descriptor.
     pub fn close(&mut self, fd: FileId) -> io::Result<()> {
+        let res = self.do_close(fd);
+        self.records.push(OpRecord {
+            kind: OpKind::Close { fd },
+            expected_ok: res.is_ok(),
+        });
+        res
+    }
+
+    fn do_close(&mut self, fd: FileId) -> io::Result<()> {
         let of = self
             .files
             .remove(&fd)
@@ -354,6 +500,15 @@ impl SimFs {
 
     /// Closes an open directory descriptor.
     pub fn close_dir(&mut self, dir: DirId) -> io::Result<()> {
+        let res = self.do_close_dir(dir);
+        self.records.push(OpRecord {
+            kind: OpKind::CloseDir { dir },
+            expected_ok: res.is_ok(),
+        });
+        res
+    }
+
+    fn do_close_dir(&mut self, dir: DirId) -> io::Result<()> {
         let id = self
             .dirs
             .remove(&dir)
@@ -381,6 +536,19 @@ impl SimFs {
 
     /// Positional write into the live page cache.
     pub fn pwrite(&mut self, fd: FileId, offset: u64, data: &[u8]) -> io::Result<usize> {
+        let res = self.do_pwrite(fd, offset, data);
+        self.records.push(OpRecord {
+            kind: OpKind::Pwrite {
+                fd,
+                offset,
+                data: data.to_vec(),
+            },
+            expected_ok: res.is_ok(),
+        });
+        res
+    }
+
+    fn do_pwrite(&mut self, fd: FileId, offset: u64, data: &[u8]) -> io::Result<usize> {
         let of = self
             .files
             .get(&fd)
@@ -400,12 +568,54 @@ impl SimFs {
         } else {
             offset
         };
+        let sec_bytes = self.cfg.sector_size.bytes();
+        match self
+            .schedule
+            .evaluate_pwrite(&of.canon_path, eff_offset, data.len(), sec_bytes)
+        {
+            WriteFaultAction::FailEio => {
+                return Err(io::Error::other("scheduled EIO on pwrite"));
+            }
+            WriteFaultAction::PartialWriteThenEio(prefix) => {
+                if prefix > 0 {
+                    let needed = self
+                        .table
+                        .newly_needed_sectors(of.inode, eff_offset, prefix)?;
+                    self.schedule.check_sector_growth(needed)?;
+                    let now = self.clock.advance_ns(1);
+                    let _ = self
+                        .table
+                        .write_file_at(of.inode, eff_offset, &data[..prefix], now);
+                }
+                return Err(io::Error::other("scheduled TornSector EIO on pwrite"));
+            }
+            WriteFaultAction::Allow => {}
+        }
+        let needed = self
+            .table
+            .newly_needed_sectors(of.inode, eff_offset, data.len())?;
+        if self.table.allocated_sectors().saturating_add(needed) > self.cfg.max_sectors {
+            return Err(io::Error::new(
+                ErrorKind::StorageFull,
+                "max_sectors capacity exceeded",
+            ));
+        }
+        self.schedule.check_sector_growth(needed)?;
         let now = self.clock.advance_ns(1);
         self.table.write_file_at(of.inode, eff_offset, data, now)
     }
 
     /// Truncates or zero-extends `fd` to `size` bytes.
     pub fn set_len(&mut self, fd: FileId, size: u64) -> io::Result<()> {
+        let res = self.do_set_len(fd, size);
+        self.records.push(OpRecord {
+            kind: OpKind::SetLen { fd, size },
+            expected_ok: res.is_ok(),
+        });
+        res
+    }
+
+    fn do_set_len(&mut self, fd: FileId, size: u64) -> io::Result<()> {
         let of = self
             .files
             .get(&fd)
@@ -423,28 +633,59 @@ impl SimFs {
 
     /// Flushes file data blocks; metadata/size durability remains gated until `sync_all`.
     pub fn sync_data(&mut self, fd: FileId) -> io::Result<()> {
+        let res = self.do_sync_data(fd);
+        self.records.push(OpRecord {
+            kind: OpKind::SyncData { fd },
+            expected_ok: res.is_ok(),
+        });
+        res
+    }
+
+    fn do_sync_data(&mut self, fd: FileId) -> io::Result<()> {
         let of = self
             .files
             .get(&fd)
             .copied_like()
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "bad FileId"))?;
+        let span = self.table.dirty_byte_span(of.inode)?;
+        self.schedule.check_sync(&of.canon_path, span)?;
         self.clock.advance_ns(1);
         self.table.sync_data_file(of.inode)
     }
 
     /// Barrier: persists dirty sectors and inode size for `fd`.
     pub fn sync_all(&mut self, fd: FileId) -> io::Result<()> {
+        let res = self.do_sync_all(fd);
+        self.records.push(OpRecord {
+            kind: OpKind::SyncAll { fd },
+            expected_ok: res.is_ok(),
+        });
+        res
+    }
+
+    fn do_sync_all(&mut self, fd: FileId) -> io::Result<()> {
         let of = self
             .files
             .get(&fd)
             .copied_like()
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "bad FileId"))?;
+        let span = self.table.dirty_byte_span(of.inode)?;
+        self.schedule.check_sync(&of.canon_path, span)?;
         self.clock.advance_ns(1);
         self.table.sync_all_file(of.inode)
     }
 
     /// Barrier: persists directory create/rename/unlink dentries for `dir`.
     pub fn sync_dir(&mut self, dir: DirId) -> io::Result<()> {
+        let res = self.do_sync_dir(dir);
+        self.records.push(OpRecord {
+            kind: OpKind::SyncDir { dir },
+            expected_ok: res.is_ok(),
+        });
+        res
+    }
+
+    fn do_sync_dir(&mut self, dir: DirId) -> io::Result<()> {
         let dir_ino = *self
             .dirs
             .get(&dir)
@@ -455,6 +696,18 @@ impl SimFs {
 
     /// Atomically renames `from` to `to`, replacing an existing destination file if present.
     pub fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+        let res = self.do_rename(from, to);
+        self.records.push(OpRecord {
+            kind: OpKind::Rename {
+                from: from.to_owned(),
+                to: to.to_owned(),
+            },
+            expected_ok: res.is_ok(),
+        });
+        res
+    }
+
+    fn do_rename(&mut self, from: &str, to: &str) -> io::Result<()> {
         let from_segs = canonicalize_path(from)?;
         let to_segs = canonicalize_path(to)?;
         let (src_p_segs, src_leaf) = split_parent(&from_segs)?;
@@ -525,11 +778,29 @@ impl SimFs {
                 self.table.maybe_reap(dst_ino);
             }
         }
+        let canon_from = normalize_rule_path(from);
+        let canon_to = normalize_rule_path(to);
+        for of in self.files.values_mut() {
+            if of.inode == src_ino && of.canon_path == canon_from {
+                of.canon_path = canon_to.clone();
+            }
+        }
         Ok(())
     }
 
     /// Unlinks a regular file entry at `path`.
     pub fn unlink(&mut self, path: &str) -> io::Result<()> {
+        let res = self.do_unlink(path);
+        self.records.push(OpRecord {
+            kind: OpKind::Unlink {
+                path: path.to_owned(),
+            },
+            expected_ok: res.is_ok(),
+        });
+        res
+    }
+
+    fn do_unlink(&mut self, path: &str) -> io::Result<()> {
         let segs = canonicalize_path(path)?;
         let (parent_segs, leaf) = split_parent(&segs)?;
         let parent_id = self.table.resolve(parent_segs)?;
@@ -562,6 +833,44 @@ impl SimFs {
         Ok(())
     }
 
+    pub(crate) fn apply_replayed_op(&mut self, kind: &OpKind) -> bool {
+        match kind {
+            OpKind::CreateDir { path, all: false } => self.do_create_dir(path).is_ok(),
+            OpKind::CreateDir { path, all: true } => self.do_create_dir_all(path).is_ok(),
+            OpKind::Open { fd, path, opts } => {
+                let ok = self.do_open_with_fd(*fd, path, *opts).is_ok();
+                if ok {
+                    self.next_fd = self.next_fd.max(fd.0.saturating_add(1));
+                }
+                ok
+            }
+            OpKind::OpenDir { dir, path } => {
+                let ok = self.do_open_dir_with_id(*dir, path).is_ok();
+                if ok {
+                    self.next_fd = self.next_fd.max(dir.0.saturating_add(1));
+                }
+                ok
+            }
+            OpKind::Close { fd } => self.do_close(*fd).is_ok(),
+            OpKind::CloseDir { dir } => self.do_close_dir(*dir).is_ok(),
+            OpKind::Pwrite { fd, offset, data } => self.do_pwrite(*fd, *offset, data).is_ok(),
+            OpKind::SetLen { fd, size } => self.do_set_len(*fd, *size).is_ok(),
+            OpKind::SyncData { fd } => self.do_sync_data(*fd).is_ok(),
+            OpKind::SyncAll { fd } => self.do_sync_all(*fd).is_ok(),
+            OpKind::SyncDir { dir } => self.do_sync_dir(*dir).is_ok(),
+            OpKind::Rename { from, to } => self.do_rename(from, to).is_ok(),
+            OpKind::Unlink { path } => self.do_unlink(path).is_ok(),
+            OpKind::AdvanceClock { delta_ns } => {
+                self.clock.advance_ns(*delta_ns);
+                true
+            }
+            OpKind::SetSchedule { schedule } => {
+                self.schedule = schedule.clone();
+                true
+            }
+        }
+    }
+
     /// Forks a post-power-cut filesystem image without mutating live pre-crash state.
     pub fn crash_fork(&self, crash_seed: u64) -> (SimFs, CrashReceipt) {
         let total_ops = self.table.surviving_dirty_op_count();
@@ -584,6 +893,8 @@ impl SimFs {
             root_seed: self.root_seed,
             clock: self.clock.clone(),
             table: post_table,
+            schedule: FaultSchedule::new(),
+            records: Vec::new(),
             next_fd: 1,
             files: BTreeMap::new(),
             dirs: BTreeMap::new(),

@@ -203,6 +203,71 @@ impl InodeTable {
         Ok(cur)
     }
 
+    pub fn newly_needed_sectors(&self, id: InodeId, offset: u64, len: usize) -> io::Result<u32> {
+        if len == 0 {
+            return Ok(0);
+        }
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "write offset overflow"))?;
+        let sec_bytes = self.sector_size.bytes() as u64;
+        let ino = self
+            .inodes
+            .get(&id)
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing inode"))?;
+        let InodeKind::File(f) = &ino.kind else {
+            return Err(io::Error::new(ErrorKind::IsADirectory, "is a directory"));
+        };
+        let first_sec = offset / sec_bytes;
+        let last_sec = (end - 1) / sec_bytes;
+        let mut newly_needed = 0u32;
+        for s in first_sec..=last_sec {
+            if !f.live_sectors.contains_key(&s) {
+                newly_needed = newly_needed.saturating_add(1);
+            }
+        }
+        Ok(newly_needed)
+    }
+
+    pub fn dirty_byte_span(&self, id: InodeId) -> io::Result<Option<(u64, u64)>> {
+        let ino = self
+            .inodes
+            .get(&id)
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing inode"))?;
+        let InodeKind::File(f) = &ino.kind else {
+            return Err(io::Error::new(ErrorKind::IsADirectory, "is a directory"));
+        };
+        if f.dirty_queue.ops.is_empty() {
+            return Ok(None);
+        }
+        let sec_bytes = self.sector_size.bytes() as u64;
+        let mut lo = u64::MAX;
+        let mut hi = 0u64;
+        for op in &f.dirty_queue.ops {
+            match op {
+                DirtyOp::SectorWrite {
+                    sector_idx,
+                    sec_off,
+                    write_end,
+                    ..
+                } => {
+                    let start = sector_idx * sec_bytes + *sec_off as u64;
+                    lo = lo.min(start);
+                    hi = hi.max(*write_end);
+                }
+                DirtyOp::MetadataSize { new_size } => {
+                    lo = lo.min(f.disk.size.min(*new_size));
+                    hi = hi.max(f.disk.size.max(*new_size));
+                }
+            }
+        }
+        if lo == u64::MAX {
+            Ok(None)
+        } else {
+            Ok(Some((lo, hi.max(lo + 1))))
+        }
+    }
+
     pub fn read_file_at(&self, id: InodeId, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         let ino = self
             .inodes
