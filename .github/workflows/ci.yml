@@ -1,16 +1,69 @@
 name: ci
 on: [push, pull_request]
-permissions: { contents: read }
+permissions:
+  contents: read
+
 jobs:
   verify:
-    strategy:
-      matrix: { os: [ubuntu-24.04, macos-14] }
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        with: { toolchain: 1.85.0, components: rustfmt, clippy }
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          toolchain: 1.85.0
+          components: clippy, rustfmt
+      - run: rustup component add --toolchain 1.85.0 clippy rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - run: cargo test --all-features --locked
+
+  verify-macos:
+    if: ${{ !github.event.repository.private }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.85.0
+          components: clippy, rustfmt
+      - run: rustup component add --toolchain 1.85.0 clippy rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --all-features --locked
+
+  security:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.85.0
+      - name: Install pinned gitleaks and cargo-deny
+        run: |
+          set -euo pipefail
+          BIN_DIR="$RUNNER_TEMP/sec-bin"
+          mkdir -p "$BIN_DIR"
+          GL_TGZ="$RUNNER_TEMP/gitleaks_8.30.1_linux_x64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 \
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" \
+            -o "$GL_TGZ"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $GL_TGZ" | sha256sum -c -
+          tar -xzf "$GL_TGZ" -C "$BIN_DIR" gitleaks
+          CD_TGZ="$RUNNER_TEMP/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz" \
+            -o "$CD_TGZ"
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $CD_TGZ" | sha256sum -c -
+          tar -xzf "$CD_TGZ" --strip-components=1 -C "$BIN_DIR" cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny
+          chmod +x "$BIN_DIR/gitleaks" "$BIN_DIR/cargo-deny"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+      - name: Secret scan (gitleaks git + dir)
+        run: |
+          gitleaks git --redact --exit-code 1 --no-banner .
+          gitleaks dir --redact --exit-code 1 --no-banner .
+      - name: Supply-chain & advisory audit (cargo-deny)
+        run: cargo deny check advisories bans licenses sources
