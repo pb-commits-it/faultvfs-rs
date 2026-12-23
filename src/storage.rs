@@ -344,14 +344,14 @@ impl InodeTable {
         } else {
             let full_secs = f.live_size / sec_bytes as u64;
             let tail_off = (f.live_size % sec_bytes as u64) as usize;
-            for idx in 0..full_secs {
-                if let Some(sec) = f.live_sectors.get(&idx) {
-                    f.disk.sectors.insert(idx, Arc::clone(sec));
-                } else {
-                    f.disk.sectors.remove(&idx);
-                }
+            f.disk.sectors.retain(|&idx, _| idx >= full_secs);
+            for (&idx, sec) in f.live_sectors.range(..full_secs) {
+                f.disk.sectors.insert(idx, Arc::clone(sec));
             }
-            if tail_off > 0 {
+            if tail_off > 0
+                && (f.disk.sectors.contains_key(&full_secs)
+                    || f.live_sectors.contains_key(&full_secs))
+            {
                 let mut merged = f
                     .disk
                     .sectors

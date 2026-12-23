@@ -154,4 +154,14 @@ fn rejects_root_escape_paths_and_enforces_open_modes() {
         fs.pwrite(ronly, 0, b"nope").unwrap_err().kind(),
         ErrorKind::PermissionDenied
     );
+
+    // Regression: read_file rejects huge sparse files gracefully instead of OOM-aborting.
+    let huge = fs
+        .open("/huge.sparse", OpenOpts::read_write_create())
+        .unwrap();
+    fs.set_len(huge, 1024 * 1024 * 1024).unwrap();
+    assert_eq!(
+        fs.read_file("/huge.sparse").unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
 }

@@ -285,3 +285,24 @@ fn regression_corrupt_final_torn_sector_never_silenced_by_metadata_size_ops() {
         );
     }
 }
+
+#[test]
+fn regression_sync_data_on_shrunk_huge_sparse_file_is_o1() {
+    let mut fs = SimFs::new(
+        SimConfig {
+            sector_size: SectorSize::B512,
+            max_sectors: 16,
+            torn_policy: TornPolicy::AtomicSectorSubset,
+            require_parent_dir_sync: false,
+        },
+        707,
+    );
+    let fd = fs
+        .open("/sparse.big", OpenOpts::read_write_create())
+        .unwrap();
+    fs.set_len(fd, u64::MAX).unwrap();
+    fs.sync_all(fd).unwrap();
+    fs.set_len(fd, u64::MAX - 1).unwrap();
+    fs.sync_data(fd).unwrap();
+    assert_eq!(fs.file_len("/sparse.big").unwrap(), u64::MAX - 1);
+}
