@@ -77,7 +77,7 @@
   <text x="60" y="430" class="mono cyano" font-size="11">2. Out-of-order subset {S0, S2, S5} + XOR tear {S7} land</text>
   <text x="60" y="450" class="mono vermilion" font-size="11">3. Unsynced "/kv.db" rename reverts to v0; orphans reaped</text>
   <rect x="58" y="464" width="500" height="36" class="subcard"/>
-  <text x="72" y="486" class="mono ink" font-size="11">ddmin: 500 -&gt; 3 ops in 0.675 ms (replay-valid FVFS\x01)</text>
+  <text x="72" y="486" class="mono ink" font-size="11">ddmin: 500 -&gt; 3 ops in 6.81 ms (replay-valid FVFS\x01)</text>
 
   <!-- Wire Strip -->
   <rect x="44" y="524" width="528" height="76" class="subcard"/>
@@ -93,34 +93,34 @@
 
   <rect x="616" y="146" width="540" height="206" class="card"/>
   <text x="634" y="170" class="sans ink" font-size="14" font-weight="600">Single-Thread Power-Cut Rate (cuts / second, axis starts at 0)</text>
-  <text x="634" y="188" class="mono muted" font-size="10">Criterion (n = 100, 95% CI) &amp; 100-workload x 1k-seed WAL sweep</text>
+  <text x="634" y="188" class="mono muted" font-size="10">Criterion (n = 100, 95% CI) &amp; 100k WAL sweep (shared load avg ~61)</text>
 
   <g class="mono muted" font-size="10">
     <line x1="780" y1="204" x2="780" y2="314" class="rule"/>
-    <line x1="865" y1="204" x2="865" y2="314" class="hairline"/>
-    <line x1="950" y1="204" x2="950" y2="314" class="hairline"/>
-    <line x1="1035" y1="204" x2="1035" y2="314" class="hairline"/>
-    <line x1="1120" y1="204" x2="1120" y2="314" class="hairline"/>
+    <line x1="860" y1="204" x2="860" y2="314" class="hairline"/>
+    <line x1="940" y1="204" x2="940" y2="314" class="hairline"/>
+    <line x1="1020" y1="204" x2="1020" y2="314" class="hairline"/>
+    <line x1="1100" y1="204" x2="1100" y2="314" class="hairline"/>
     <text x="780" y="330" text-anchor="middle">0</text>
-    <text x="865" y="330" text-anchor="middle">0.5M</text>
-    <text x="950" y="330" text-anchor="middle">1.0M</text>
-    <text x="1035" y="330" text-anchor="middle">1.5M</text>
-    <text x="1120" y="330" text-anchor="middle">2.0M/s</text>
+    <text x="860" y="330" text-anchor="middle">150k</text>
+    <text x="940" y="330" text-anchor="middle">300k</text>
+    <text x="1020" y="330" text-anchor="middle">450k</text>
+    <text x="1100" y="330" text-anchor="middle">600k/s</text>
   </g>
 
-  <text x="634" y="228" class="mono ink" font-size="11">crash_fork kernel</text>
-  <text x="634" y="242" class="mono muted" font-size="10">686.4 ns / cut</text>
-  <rect x="780" y="214" width="248" height="26" class="sec-ok"/>
-  <line x1="1024" y1="227" x2="1031" y2="227" stroke="#E9E6DD" stroke-width="2"/>
-  <text x="1037" y="231" class="mono ink" font-size="11" font-weight="600">1.46M/s</text>
+  <text x="634" y="228" class="mono ink" font-size="11">crash_fork (wall)</text>
+  <text x="634" y="242" class="mono muted" font-size="10">2.42 us / cut</text>
+  <rect x="780" y="214" width="220" height="26" class="sec-ok"/>
+  <line x1="981" y1="227" x2="1022" y2="227" stroke="#E9E6DD" stroke-width="2"/>
+  <text x="1028" y="231" class="mono ink" font-size="11" font-weight="600">412.8k/s</text>
 
   <text x="634" y="272" class="mono ink" font-size="11">HardenedCrcWal</text>
-  <text x="634" y="286" class="mono muted" font-size="10">100k cuts: 0.603 s</text>
-  <rect x="780" y="258" width="28" height="26" class="sec-ok"/>
-  <text x="816" y="275" class="mono ink" font-size="11" font-weight="600">166.0k/s (100 WAL workloads + CRC)</text>
+  <text x="634" y="286" class="mono muted" font-size="10">0.380s CPU / 1.54s</text>
+  <rect x="780" y="258" width="140" height="26" class="sec-ok"/>
+  <text x="928" y="275" class="mono ink" font-size="11" font-weight="600">263.2k/s CPU (64.9k wall)</text>
 
-  <line x1="789" y1="204" x2="789" y2="314" stroke="#EE5C40" stroke-width="1.5" stroke-dasharray="3 3"/>
-  <text x="795" y="308" class="mono vermilion" font-size="10">50k/s gate (100k &lt; 2.0 s) — 3.3x headroom</text>
+  <line x1="807" y1="204" x2="807" y2="314" stroke="#EE5C40" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text x="814" y="308" class="mono vermilion" font-size="10">50k/s gate (100k &lt; 2.0 s) — 5.3x CPU / 1.3x wall</text>
 
   <!-- Trophy Case Table -->
   <text x="616" y="380" class="mono ink" font-size="12" font-weight="600">03 / STORAGE BUG TROPHY CASE &amp; ZELLER DDMIN RESULTS</text>
@@ -152,7 +152,7 @@
   <text x="938" y="556" class="mono muted" font-size="12">0 failures</text>
   <text x="1036" y="556" class="mono cyano" font-size="11" font-weight="600">0 VIOLATIONS</text>
 
-  <text x="632" y="590" class="mono muted" font-size="10">ddmin 500-op shrink: 0.675 ms mean (95% CI [0.645, 0.709] ms, n=100)</text>
+  <text x="632" y="590" class="mono muted" font-size="10">ddmin 500-op shrink: 6.81 ms mean (95% CI [6.46, 7.16] ms, n=100)</text>
 
   <!-- Footer -->
   <line x1="20" y1="616" x2="1180" y2="616" class="rule"/>
