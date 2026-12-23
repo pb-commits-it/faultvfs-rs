@@ -191,4 +191,33 @@ fn regression_rename_updates_open_fd_eio_on_sync_and_clears_replaced_inode_path(
         .expect("replaced unlinked inode must not match /kv.db path rule");
     // Renamed `tmp_fd` now resolves to `/kv.db`, so `eio_on_sync("/kv.db")` triggers EIO:
     assert_eq!(fs.sync_all(tmp_fd).unwrap_err().kind(), ErrorKind::Other);
+
+    // Malformed empty-path rule must NEVER match anonymous unlinked/replaced `old_fd`:
+    fs.pwrite(old_fd, 6, b"-more").unwrap();
+    fs.set_schedule(FaultSchedule::new().with_rule(FaultRule::eio_on_sync("", (0, 4096))));
+    fs.sync_all(old_fd)
+        .expect("empty path rule must not match anonymous unlinked fd");
+
+    // Replaying FileId(u32::MAX) followed by live `open` must not overflow `next_fd`:
+    let hi_trace = OpTrace::new(
+        SimConfig::default(),
+        1,
+        vec![faultvfs::OpRecord {
+            kind: faultvfs::OpKind::Open {
+                fd: faultvfs::FileId(u32::MAX),
+                path: String::from("/maxfd.bin"),
+                opts: OpenOpts::read_write_create(),
+            },
+            expected_ok: true,
+        }],
+    );
+    let mut re_hi = OpTrace::decode(&hi_trace.encode())
+        .unwrap()
+        .replay()
+        .unwrap();
+    let next = re_hi
+        .open("/after_max.bin", OpenOpts::read_write_create())
+        .expect("open after FileId(u32::MAX) replay must wrap safely to free non-zero FileId");
+    assert_ne!(next.0, 0);
+    assert_ne!(next.0, u32::MAX);
 }

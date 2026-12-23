@@ -227,7 +227,7 @@ impl OpTrace {
         }
         if need_crash_meta {
             let pay = match &self.crash_mask {
-                Some(m) => encode_mask(m),
+                Some(m) => encode_mask(m)?,
                 None => Vec::new(),
             };
             write_raw_frame(
@@ -451,11 +451,11 @@ fn encode_frame(out: &mut Vec<u8>, rec: &OpRecord) -> Result<(), Error> {
             write_raw_frame(out, pack_tag(0x0D, ok), 0, *delta_ns, &[])
         }
         OpKind::SetSchedule { schedule } => {
-            let pay = encode_schedule(schedule);
+            let pay = encode_schedule(schedule)?;
             write_raw_frame(out, pack_tag(0x0E, ok), 0, 0, &pay)
         }
         OpKind::Crash { crash_seed, mask } => {
-            let pay = encode_mask(mask);
+            let pay = encode_mask(mask)?;
             write_raw_frame(out, pack_tag(0x0F, ok), 0, *crash_seed, &pay)
         }
     }
@@ -506,7 +506,7 @@ fn decode_frame(wire_tag: u8, id: u32, off: u64, payload: &[u8]) -> Result<OpRec
                 return Err(Error::TraceCorrupt);
             }
             let flen = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
-            if payload.len() < 4 + flen {
+            if payload.len() - 4 < flen {
                 return Err(Error::TraceCorrupt);
             }
             OpKind::Rename {
@@ -530,15 +530,23 @@ fn decode_frame(wire_tag: u8, id: u32, off: u64, payload: &[u8]) -> Result<OpRec
     Ok(OpRecord { kind, expected_ok })
 }
 
-fn encode_mask(mask: &TornSectorMask) -> Vec<u8> {
+fn encode_mask(mask: &TornSectorMask) -> Result<Vec<u8>, Error> {
     let bits = mask.bits();
+    if bits.len() > MAX_TRACE_RECORDS as usize {
+        return Err(Error::RecordLimitExceeded(
+            bits.len().min(u32::MAX as usize) as u32,
+        ));
+    }
+    let bit_len_u32 =
+        u32::try_from(bits.len()).map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
     let byte_len = bits.len().div_ceil(8);
     let mut out = Vec::with_capacity(10 + byte_len);
-    out.extend_from_slice(&(bits.len() as u32).to_le_bytes());
+    out.extend_from_slice(&bit_len_u32.to_le_bytes());
     match mask.corrupt_tail() {
         Some((idx, xor)) => {
+            let idx_u32 = u32::try_from(idx).map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
             out.push(1);
-            out.extend_from_slice(&(idx as u32).to_le_bytes());
+            out.extend_from_slice(&idx_u32.to_le_bytes());
             out.push(xor);
         }
         None => {
@@ -554,7 +562,7 @@ fn encode_mask(mask: &TornSectorMask) -> Vec<u8> {
         }
     }
     out.extend_from_slice(&packed);
-    out
+    Ok(out)
 }
 
 fn decode_mask(bytes: &[u8]) -> Result<TornSectorMask, Error> {
@@ -584,7 +592,12 @@ fn decode_mask(bytes: &[u8]) -> Result<TornSectorMask, Error> {
     Ok(TornSectorMask::new(bits, corrupt_tail))
 }
 
-fn encode_schedule(sched: &FaultSchedule) -> Vec<u8> {
+fn encode_schedule(sched: &FaultSchedule) -> Result<Vec<u8>, Error> {
+    if sched.rules().len() > 65_536 {
+        return Err(Error::RecordLimitExceeded(
+            sched.rules().len().min(u32::MAX as usize) as u32,
+        ));
+    }
     let mut out = Vec::new();
     out.extend_from_slice(&(sched.rules().len() as u32).to_le_bytes());
     for r in sched.rules() {
@@ -600,11 +613,13 @@ fn encode_schedule(sched: &FaultSchedule) -> Vec<u8> {
                 byte_range,
                 sync_only,
             } => {
+                let plen =
+                    u32::try_from(path.len()).map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
                 out.push(2);
                 out.push(u8::from(*sync_only));
                 out.extend_from_slice(&byte_range.0.to_le_bytes());
                 out.extend_from_slice(&byte_range.1.to_le_bytes());
-                out.extend_from_slice(&(path.len() as u32).to_le_bytes());
+                out.extend_from_slice(&plen.to_le_bytes());
                 out.extend_from_slice(path.as_bytes());
             }
             FaultRule::TornSector {
@@ -612,15 +627,17 @@ fn encode_schedule(sched: &FaultSchedule) -> Vec<u8> {
                 sector_idx,
                 valid_prefix_bytes,
             } => {
+                let plen =
+                    u32::try_from(path.len()).map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
                 out.push(3);
                 out.extend_from_slice(&sector_idx.to_le_bytes());
                 out.extend_from_slice(&valid_prefix_bytes.to_le_bytes());
-                out.extend_from_slice(&(path.len() as u32).to_le_bytes());
+                out.extend_from_slice(&plen.to_le_bytes());
                 out.extend_from_slice(path.as_bytes());
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn decode_schedule(bytes: &[u8]) -> Result<FaultSchedule, Error> {

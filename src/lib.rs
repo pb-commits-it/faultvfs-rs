@@ -234,7 +234,7 @@ pub struct DirId(pub u32);
 struct OpenFile {
     inode: InodeId,
     opts: OpenOpts,
-    canon_path: String,
+    canon_path: Option<String>,
 }
 
 /// Deterministic in-memory block, page-cache, and dentry virtual filesystem.
@@ -419,10 +419,10 @@ impl SimFs {
     /// Opens or creates a regular file according to `opts`.
     pub fn open(&mut self, path: &str, opts: OpenOpts) -> io::Result<FileId> {
         self.flush_external_clock_ops();
-        let candidate_fd = FileId(self.next_fd);
+        let candidate_fd = self.alloc_free_file_id()?;
         let res = self.do_open_with_fd(candidate_fd, path, opts);
         let rec_fd = if res.is_ok() {
-            self.next_fd += 1;
+            self.next_fd = candidate_fd.0.saturating_add(1);
             candidate_fd
         } else {
             FileId(0)
@@ -507,7 +507,7 @@ impl SimFs {
             OpenFile {
                 inode: inode_id,
                 opts,
-                canon_path: format!("/{}", segs.join("/")),
+                canon_path: Some(format!("/{}", segs.join("/"))),
             },
         );
         Ok(fd)
@@ -516,10 +516,10 @@ impl SimFs {
     /// Opens a directory descriptor for `sync_dir`.
     pub fn open_dir(&mut self, path: &str) -> io::Result<DirId> {
         self.flush_external_clock_ops();
-        let candidate_dir = DirId(self.next_fd);
+        let candidate_dir = self.alloc_free_dir_id()?;
         let res = self.do_open_dir_with_id(candidate_dir, path);
         let rec_dir = if res.is_ok() {
-            self.next_fd += 1;
+            self.next_fd = candidate_dir.0.saturating_add(1);
             candidate_dir
         } else {
             DirId(0)
@@ -652,10 +652,13 @@ impl SimFs {
         };
         let origin = self.active_op_idx();
         let sec_bytes = self.cfg.sector_size.bytes();
-        match self
-            .schedule
-            .evaluate_pwrite(&of.canon_path, eff_offset, data.len(), sec_bytes)
-        {
+        let action = match of.canon_path.as_deref() {
+            Some(cp) => self
+                .schedule
+                .evaluate_pwrite(cp, eff_offset, data.len(), sec_bytes),
+            None => WriteFaultAction::Allow,
+        };
+        match action {
             WriteFaultAction::FailEio => {
                 return Err(io::Error::other("scheduled EIO on pwrite"));
             }
@@ -745,7 +748,9 @@ impl SimFs {
             .copied_like()
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "bad FileId"))?;
         let span = self.table.dirty_byte_span(of.inode)?;
-        self.schedule.check_sync(&of.canon_path, span)?;
+        if let Some(cp) = of.canon_path.as_deref() {
+            self.schedule.check_sync(cp, span)?;
+        }
         let origin = self.active_op_idx();
         self.clock.tick_internal_ns(1);
         self.table.sync_data_file(of.inode, origin)
@@ -772,7 +777,9 @@ impl SimFs {
             .copied_like()
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "bad FileId"))?;
         let span = self.table.dirty_byte_span(of.inode)?;
-        self.schedule.check_sync(&of.canon_path, span)?;
+        if let Some(cp) = of.canon_path.as_deref() {
+            self.schedule.check_sync(cp, span)?;
+        }
         self.clock.tick_internal_ns(1);
         self.table.sync_all_file(of.inode)
     }
@@ -883,16 +890,16 @@ impl SimFs {
                 }
                 // Clear path on open FDs bound to the replaced orphan inode so path rules target only `src_ino`.
                 for of in self.files.values_mut() {
-                    if of.inode == dst_ino && of.canon_path == canon_to {
-                        of.canon_path.clear();
+                    if of.inode == dst_ino && of.canon_path.as_deref() == Some(canon_to.as_str()) {
+                        of.canon_path = None;
                     }
                 }
                 self.table.maybe_reap(dst_ino);
             }
         }
         for of in self.files.values_mut() {
-            if of.inode == src_ino && of.canon_path == canon_from {
-                of.canon_path = canon_to.clone();
+            if of.inode == src_ino && of.canon_path.as_deref() == Some(canon_from.as_str()) {
+                of.canon_path = Some(canon_to.clone());
             }
         }
         Ok(())
@@ -942,8 +949,8 @@ impl SimFs {
             ino.nlink = ino.nlink.saturating_sub(1);
             if ino.nlink == 0 {
                 for of in self.files.values_mut() {
-                    if of.inode == target_id && of.canon_path == canon {
-                        of.canon_path.clear();
+                    if of.inode == target_id && of.canon_path.as_deref() == Some(canon.as_str()) {
+                        of.canon_path = None;
                     }
                 }
             }
@@ -952,20 +959,38 @@ impl SimFs {
         Ok(())
     }
 
-    fn unused_probe_file_id(&self) -> FileId {
-        let mut cand = self.next_fd.max(1);
-        while self.files.contains_key(&FileId(cand)) {
+    fn alloc_free_file_id(&self) -> io::Result<FileId> {
+        let start = self.next_fd.max(1);
+        let mut cand = start;
+        loop {
+            if cand != 0 && !self.files.contains_key(&FileId(cand)) {
+                return Ok(FileId(cand));
+            }
             cand = cand.wrapping_add(1);
+            if cand == 0 {
+                cand = 1;
+            }
+            if cand == start {
+                return Err(io::Error::other("FileId u32 space exhausted"));
+            }
         }
-        FileId(cand)
     }
 
-    fn unused_probe_dir_id(&self) -> DirId {
-        let mut cand = self.next_fd.max(1);
-        while self.dirs.contains_key(&DirId(cand)) {
+    fn alloc_free_dir_id(&self) -> io::Result<DirId> {
+        let start = self.next_fd.max(1);
+        let mut cand = start;
+        loop {
+            if cand != 0 && !self.dirs.contains_key(&DirId(cand)) {
+                return Ok(DirId(cand));
+            }
             cand = cand.wrapping_add(1);
+            if cand == 0 {
+                cand = 1;
+            }
+            if cand == start {
+                return Err(io::Error::other("DirId u32 space exhausted"));
+            }
         }
-        DirId(cand)
     }
 
     pub(crate) fn apply_replayed_op(&mut self, kind: &OpKind, expected_ok: bool) -> bool {
@@ -976,7 +1001,10 @@ impl SimFs {
                 let target_fd = if expected_ok {
                     *fd
                 } else {
-                    self.unused_probe_file_id()
+                    match self.alloc_free_file_id() {
+                        Ok(id) => id,
+                        Err(_) => return false,
+                    }
                 };
                 let ok = self.do_open_with_fd(target_fd, path, *opts).is_ok();
                 if ok {
@@ -992,7 +1020,10 @@ impl SimFs {
                 let target_dir = if expected_ok {
                     *dir
                 } else {
-                    self.unused_probe_dir_id()
+                    match self.alloc_free_dir_id() {
+                        Ok(id) => id,
+                        Err(_) => return false,
+                    }
                 };
                 let ok = self.do_open_dir_with_id(target_dir, path).is_ok();
                 if ok {
@@ -1114,12 +1145,26 @@ impl SimFs {
         }
     }
 
+    /// Maximum whole-file buffer (`256 MiB`) allocated by [`SimFs::read_file`] (`pread` reads any sparse offset).
+    pub const MAX_READ_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
     /// Reads the entire contents of regular file `path` without mutating open-FD state.
     pub fn read_file(&self, path: &str) -> io::Result<Vec<u8>> {
         let len = self.file_len(path)?;
+        if len > Self::MAX_READ_FILE_BYTES {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "file exceeds 256 MiB read_file cap; use pread for huge sparse files",
+            ));
+        }
+        let cap = usize::try_from(len)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "file length overflows usize"))?;
         let segs = canonicalize_path(path)?;
         let id = self.table.resolve(&segs)?;
-        let mut out = vec![0u8; len as usize];
+        let mut out = Vec::new();
+        out.try_reserve_exact(cap)
+            .map_err(|_| io::Error::new(ErrorKind::OutOfMemory, "read_file allocation failed"))?;
+        out.resize(cap, 0);
         self.table.read_file_at(id, 0, &mut out)?;
         Ok(out)
     }
