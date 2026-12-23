@@ -47,6 +47,124 @@ pub enum TornPolicy {
     CorruptFinalTornSector(u8),
 }
 
+/// Bitmask of pending un-`fsync`ed sector/metadata operations materialized during a power cut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TornSectorMask {
+    bits: Vec<bool>,
+    corrupt_tail: Option<(usize, u8)>,
+}
+
+impl TornSectorMask {
+    /// Creates an explicit mask (used by replay and `ddmin` mask shrinking).
+    pub fn new(bits: Vec<bool>, corrupt_tail: Option<(usize, u8)>) -> Self {
+        let corrupt_tail = corrupt_tail.filter(|&(idx, _)| bits.get(idx).copied().unwrap_or(false));
+        Self { bits, corrupt_tail }
+    }
+
+    /// Deterministically samples a crash writeback mask for `count` pending dirty operations.
+    pub fn sample(policy: TornPolicy, root_seed: u64, crash_seed: u64, count: usize) -> Self {
+        if count == 0 {
+            return Self {
+                bits: Vec::new(),
+                corrupt_tail: None,
+            };
+        }
+        let mut rng = SplitMix64::new(root_seed ^ crash_seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let _ = rng.next_u64();
+        let mut bits = vec![false; count];
+        let mut corrupt_tail = None;
+
+        match policy {
+            TornPolicy::AtomicSectorSubset => match rng.next_usize(8) {
+                0 => {}
+                1 => {
+                    let idx = if count > 1 {
+                        1 + rng.next_usize(count - 1)
+                    } else {
+                        0
+                    };
+                    bits[idx] = true;
+                }
+                2 => {
+                    let k = if count > 1 {
+                        1 + rng.next_usize(count - 1)
+                    } else {
+                        1
+                    };
+                    bits[..k].fill(true);
+                }
+                3 => {
+                    let k = if count > 1 {
+                        1 + rng.next_usize(count - 1)
+                    } else {
+                        0
+                    };
+                    bits[k..].fill(true);
+                }
+                _ => {
+                    let mut word = 0u64;
+                    for (i, slot) in bits.iter_mut().enumerate() {
+                        if i % 64 == 0 {
+                            word = rng.next_u64();
+                        }
+                        *slot = ((word >> (i % 64)) & 1) == 1;
+                    }
+                }
+            },
+            TornPolicy::PrefixSectorsOnly => {
+                let k = rng.next_usize(count + 1);
+                bits[..k].fill(true);
+            }
+            TornPolicy::CorruptFinalTornSector(mask) => {
+                let eff = if mask == 0 { 0xFF } else { mask };
+                let torn_idx = rng.next_usize(count);
+                bits[..=torn_idx].fill(true);
+                corrupt_tail = Some((torn_idx, eff));
+            }
+        }
+        Self { bits, corrupt_tail }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.bits.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.bits.is_empty()
+    }
+
+    #[inline]
+    pub fn bits(&self) -> &[bool] {
+        &self.bits
+    }
+
+    #[inline]
+    pub fn is_landed(&self, idx: usize) -> bool {
+        self.bits.get(idx).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn landed_count(&self) -> usize {
+        self.bits.iter().filter(|&&b| b).count()
+    }
+
+    #[inline]
+    pub fn set_bit_indices(&self) -> Vec<usize> {
+        self.bits
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| b.then_some(i))
+            .collect()
+    }
+
+    #[inline]
+    pub fn corrupt_tail(&self) -> Option<(usize, u8)> {
+        self.corrupt_tail
+    }
+}
+
 /// Deterministic Sebastiano Vigna `SplitMix64` PRNG (`0` external dependencies).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitMix64 {

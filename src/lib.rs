@@ -9,8 +9,18 @@ use std::io::{self, ErrorKind};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::geometry::{canonicalize_path, split_parent};
-pub use crate::geometry::{SectorSize, SplitMix64, TornPolicy};
+pub use crate::geometry::{SectorSize, SplitMix64, TornPolicy, TornSectorMask};
 use crate::storage::{DirInode, FileInode, InodeId, InodeKind, InodeTable, ROOT_INODE};
+
+/// Summary receipt returned by [`SimFs::crash_fork`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrashReceipt {
+    pub crash_seed: u64,
+    pub mask: TornSectorMask,
+    pub landed_sector_ops: usize,
+    pub total_dirty_sector_ops: usize,
+    pub reverted_dentries: usize,
+}
 
 /// Configuration for [`SimFs`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,10 +215,12 @@ impl SimFs {
         }
         let now = self.clock.advance_ns(1);
         let new_id = self.table.alloc_inode(InodeKind::Dir(DirInode::new(now)));
+        let req_sync = self.cfg.require_parent_dir_sync;
         if let Some(parent) = self.table.inodes.get_mut(&parent_id) {
             parent.nlink = parent.nlink.saturating_add(1);
             if let InodeKind::Dir(d) = &mut parent.kind {
                 d.live_entries.insert(leaf.to_owned(), new_id);
+                d.record_dentry_mutation(req_sync);
                 d.mtime_ns = now;
             }
         }
@@ -283,10 +295,12 @@ impl SimFs {
                 if !opts.create && !opts.create_new {
                     return Err(io::Error::new(ErrorKind::NotFound, "file not found"));
                 }
+                let req_sync = self.cfg.require_parent_dir_sync;
                 let new_id = self.table.alloc_inode(InodeKind::File(FileInode::new(now)));
                 if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&parent_id).unwrap().kind
                 {
                     d.live_entries.insert(leaf.to_owned(), new_id);
+                    d.record_dentry_mutation(req_sync);
                     d.mtime_ns = now;
                 }
                 new_id
@@ -409,29 +423,34 @@ impl SimFs {
 
     /// Flushes file data blocks; metadata/size durability remains gated until `sync_all`.
     pub fn sync_data(&mut self, fd: FileId) -> io::Result<()> {
-        if !self.files.contains_key(&fd) {
-            return Err(io::Error::new(ErrorKind::InvalidInput, "bad FileId"));
-        }
+        let of = self
+            .files
+            .get(&fd)
+            .copied_like()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "bad FileId"))?;
         self.clock.advance_ns(1);
-        Ok(())
+        self.table.sync_data_file(of.inode)
     }
 
     /// Barrier: persists dirty sectors and inode size for `fd`.
     pub fn sync_all(&mut self, fd: FileId) -> io::Result<()> {
-        if !self.files.contains_key(&fd) {
-            return Err(io::Error::new(ErrorKind::InvalidInput, "bad FileId"));
-        }
+        let of = self
+            .files
+            .get(&fd)
+            .copied_like()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "bad FileId"))?;
         self.clock.advance_ns(1);
-        Ok(())
+        self.table.sync_all_file(of.inode)
     }
 
     /// Barrier: persists directory create/rename/unlink dentries for `dir`.
     pub fn sync_dir(&mut self, dir: DirId) -> io::Result<()> {
-        if !self.dirs.contains_key(&dir) {
-            return Err(io::Error::new(ErrorKind::InvalidInput, "bad DirId"));
-        }
+        let dir_ino = *self
+            .dirs
+            .get(&dir)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "bad DirId"))?;
         self.clock.advance_ns(1);
-        Ok(())
+        self.table.sync_dir_inode(dir_ino)
     }
 
     /// Atomically renames `from` to `to`, replacing an existing destination file if present.
@@ -478,13 +497,25 @@ impl SimFs {
         }
 
         let now = self.clock.advance_ns(1);
-        if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&src_parent).unwrap().kind {
-            d.live_entries.remove(src_leaf);
-            d.mtime_ns = now;
-        }
-        if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&dst_parent).unwrap().kind {
-            d.live_entries.insert(dst_leaf.to_owned(), src_ino);
-            d.mtime_ns = now;
+        let req_sync = self.cfg.require_parent_dir_sync;
+        if src_parent == dst_parent {
+            if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&src_parent).unwrap().kind {
+                d.live_entries.remove(src_leaf);
+                d.live_entries.insert(dst_leaf.to_owned(), src_ino);
+                d.record_dentry_mutation(req_sync);
+                d.mtime_ns = now;
+            }
+        } else {
+            if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&src_parent).unwrap().kind {
+                d.live_entries.remove(src_leaf);
+                d.record_dentry_mutation(req_sync);
+                d.mtime_ns = now;
+            }
+            if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&dst_parent).unwrap().kind {
+                d.live_entries.insert(dst_leaf.to_owned(), src_ino);
+                d.record_dentry_mutation(req_sync);
+                d.mtime_ns = now;
+            }
         }
         if let Some(dst_ino) = dst_existing {
             if dst_ino != src_ino {
@@ -518,8 +549,10 @@ impl SimFs {
             ));
         }
         let now = self.clock.advance_ns(1);
+        let req_sync = self.cfg.require_parent_dir_sync;
         if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&parent_id).unwrap().kind {
             d.live_entries.remove(leaf);
+            d.record_dentry_mutation(req_sync);
             d.mtime_ns = now;
         }
         if let Some(ino) = self.table.inodes.get_mut(&target_id) {
@@ -527,6 +560,42 @@ impl SimFs {
         }
         self.table.maybe_reap(target_id);
         Ok(())
+    }
+
+    /// Forks a post-power-cut filesystem image without mutating live pre-crash state.
+    pub fn crash_fork(&self, crash_seed: u64) -> (SimFs, CrashReceipt) {
+        let total_ops = self.table.surviving_dirty_op_count();
+        let mask =
+            TornSectorMask::sample(self.cfg.torn_policy, self.root_seed, crash_seed, total_ops);
+        self.crash_fork_with_mask(crash_seed, mask)
+    }
+
+    /// Forks a post-power-cut filesystem image using an explicit [`TornSectorMask`].
+    pub fn crash_fork_with_mask(
+        &self,
+        crash_seed: u64,
+        mask: TornSectorMask,
+    ) -> (SimFs, CrashReceipt) {
+        let total_dirty_sector_ops = self.table.surviving_dirty_op_count();
+        let (post_table, reverted_dentries, landed_sector_ops) =
+            self.table.materialize_crash(&mask);
+        let post_fs = SimFs {
+            cfg: self.cfg.clone(),
+            root_seed: self.root_seed,
+            clock: self.clock.clone(),
+            table: post_table,
+            next_fd: 1,
+            files: BTreeMap::new(),
+            dirs: BTreeMap::new(),
+        };
+        let receipt = CrashReceipt {
+            crash_seed,
+            mask,
+            landed_sector_ops,
+            total_dirty_sector_ops,
+            reverted_dentries,
+        };
+        (post_fs, receipt)
     }
 
     /// Returns `true` if `path` currently resolves in the live namespace.
