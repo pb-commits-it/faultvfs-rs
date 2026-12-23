@@ -3,6 +3,7 @@
 
 mod fault;
 mod geometry;
+mod shrink;
 mod storage;
 mod trace;
 
@@ -14,6 +15,7 @@ use crate::fault::{normalize_rule_path, WriteFaultAction};
 pub use crate::fault::{FaultRule, FaultSchedule};
 use crate::geometry::{canonicalize_path, split_parent};
 pub use crate::geometry::{SectorSize, SplitMix64, TornPolicy, TornSectorMask};
+pub use crate::shrink::{shrink_failing_trace, ExplorationFailure, MinimizedFailure, SimRunner};
 use crate::storage::{DirInode, FileInode, InodeId, InodeKind, InodeTable, ROOT_INODE};
 pub use crate::trace::{crc32c, Error, OpKind, OpRecord, OpTrace, MAX_TRACE_RECORDS};
 
@@ -263,6 +265,10 @@ impl SimFs {
 
     pub(crate) fn push_trace_record(&mut self, rec: OpRecord) {
         self.records.push(rec);
+    }
+
+    pub(crate) fn dirty_op_count_for_shrink(&self) -> usize {
+        self.table.surviving_dirty_op_count()
     }
 
     /// Creates a single directory at `path`.
