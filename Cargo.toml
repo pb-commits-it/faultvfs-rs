@@ -1,0 +1,13 @@
+[package]
+name = "faultvfs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Deterministic power-cut virtual filesystem, monotonic clock, and Zeller ddmin crash-trace minimizer"
+repository = "https://github.com/pb-commits-it/faultvfs-rs"
+readme = "README.md"
+keywords = ["filesystem", "testing", "determinism", "wal", "fault-injection"]
+categories = ["development-tools::testing", "filesystem", "simulation"]
+
+[dependencies]
