@@ -564,9 +564,13 @@ impl SimFs {
 
     /// Forks a post-power-cut filesystem image without mutating live pre-crash state.
     pub fn crash_fork(&self, crash_seed: u64) -> (SimFs, CrashReceipt) {
-        let total_ops = self.table.surviving_dirty_op_count();
-        let mask =
-            TornSectorMask::sample(self.cfg.torn_policy, self.root_seed, crash_seed, total_ops);
+        let kinds = self.table.surviving_dirty_op_kinds();
+        let mask = TornSectorMask::sample_with_kinds(
+            self.cfg.torn_policy,
+            self.root_seed,
+            crash_seed,
+            &kinds,
+        );
         self.crash_fork_with_mask(crash_seed, mask)
     }
 

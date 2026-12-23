@@ -16,13 +16,19 @@ pub(crate) type SectorMap = BTreeMap<u64, Arc<[u8]>>;
 pub(crate) enum DirtyOp {
     SectorWrite {
         sector_idx: u64,
-        sec_off: u16,
-        bytes: Box<[u8]>,
+        sector: Arc<[u8]>,
         write_end: u64,
     },
     MetadataSize {
         new_size: u64,
     },
+}
+
+impl DirtyOp {
+    #[inline]
+    pub fn is_sector_write(&self) -> bool {
+        matches!(self, Self::SectorWrite { .. })
+    }
 }
 
 /// Per-inode volatile writeback queue separating live page cache from committed [`BlockDisk`].
@@ -140,7 +146,15 @@ impl InodeTable {
         self.inodes
             .values()
             .map(|ino| match &ino.kind {
-                InodeKind::File(f) => f.live_sectors.len() as u32,
+                InodeKind::File(f) => {
+                    let extra_disk = f
+                        .disk
+                        .sectors
+                        .keys()
+                        .filter(|k| !f.live_sectors.contains_key(k))
+                        .count();
+                    (f.live_sectors.len() + extra_disk) as u32
+                }
                 InodeKind::Dir(_) => 0,
             })
             .sum()
@@ -260,7 +274,7 @@ impl InodeTable {
         let last_sec = (end - 1) / sec_bytes as u64;
         let mut newly_needed = 0u32;
         for s in first_sec..=last_sec {
-            if !f.live_sectors.contains_key(&s) {
+            if !f.live_sectors.contains_key(&s) && !f.disk.sectors.contains_key(&s) {
                 newly_needed = newly_needed.saturating_add(1);
             }
         }
@@ -284,11 +298,11 @@ impl InodeTable {
                 .or_insert_with(|| Arc::from(vec![0u8; sec_bytes]));
             let mut owned = entry.to_vec();
             owned[sec_off..sec_off + chunk].copy_from_slice(slice);
-            *entry = Arc::from(owned);
+            let snapshot: Arc<[u8]> = Arc::from(owned);
+            *entry = Arc::clone(&snapshot);
             f.dirty_queue.ops.push(DirtyOp::SectorWrite {
                 sector_idx: sec_idx,
-                sec_off: sec_off as u16,
-                bytes: Box::from(slice),
+                sector: snapshot,
                 write_end: pos + chunk as u64,
             });
             done += chunk;
@@ -317,6 +331,7 @@ impl InodeTable {
     }
 
     pub fn sync_data_file(&mut self, id: InodeId) -> io::Result<()> {
+        let sec_bytes = self.sector_size.bytes();
         let ino = self
             .inodes
             .get_mut(&id)
@@ -324,7 +339,33 @@ impl InodeTable {
         let InodeKind::File(f) = &mut ino.kind else {
             return Err(io::Error::new(ErrorKind::IsADirectory, "is a directory"));
         };
-        f.disk.sectors = f.live_sectors.clone();
+        if f.live_size >= f.disk.size {
+            f.disk.sectors = f.live_sectors.clone();
+        } else {
+            let full_secs = f.live_size / sec_bytes as u64;
+            let tail_off = (f.live_size % sec_bytes as u64) as usize;
+            for idx in 0..full_secs {
+                if let Some(sec) = f.live_sectors.get(&idx) {
+                    f.disk.sectors.insert(idx, Arc::clone(sec));
+                } else {
+                    f.disk.sectors.remove(&idx);
+                }
+            }
+            if tail_off > 0 {
+                let mut merged = f
+                    .disk
+                    .sectors
+                    .get(&full_secs)
+                    .map(|s| s.to_vec())
+                    .unwrap_or_else(|| vec![0u8; sec_bytes]);
+                if let Some(live_tail) = f.live_sectors.get(&full_secs) {
+                    merged[..tail_off].copy_from_slice(&live_tail[..tail_off]);
+                } else {
+                    merged[..tail_off].fill(0);
+                }
+                f.disk.sectors.insert(full_secs, Arc::from(merged));
+            }
+        }
         f.dirty_queue.ops.clear();
         if f.live_size != f.disk.size {
             f.dirty_queue.ops.push(DirtyOp::MetadataSize {
@@ -372,15 +413,23 @@ impl InodeTable {
 
     /// Computes which inodes survive dentry rollback and counts their pending dirty ops.
     pub fn surviving_dirty_op_count(&self) -> usize {
+        self.surviving_dirty_op_kinds().len()
+    }
+
+    pub fn surviving_dirty_op_kinds(&self) -> Vec<bool> {
         let reachable = self.committed_reachable_inodes();
-        self.inodes
-            .iter()
-            .filter(|(id, _)| reachable.contains(id))
-            .map(|(_, ino)| match &ino.kind {
-                InodeKind::File(f) => f.dirty_queue.ops.len(),
-                InodeKind::Dir(_) => 0,
-            })
-            .sum()
+        let mut out = Vec::new();
+        for (id, ino) in &self.inodes {
+            if !reachable.contains(id) {
+                continue;
+            }
+            if let InodeKind::File(f) = &ino.kind {
+                for op in &f.dirty_queue.ops {
+                    out.push(op.is_sector_write());
+                }
+            }
+        }
+        out
     }
 
     fn committed_reachable_inodes(&self) -> BTreeSet<InodeId> {
@@ -440,38 +489,46 @@ impl InodeTable {
             };
             let mut sectors = f.disk.sectors.clone();
             let mut size = f.disk.size;
+            let mut meta_barrier_intact = true;
+            let mut last_landed_sector: Option<u64> = None;
             for op in &f.dirty_queue.ops {
                 let idx = global_idx;
                 global_idx += 1;
-                if !mask.is_landed(idx) {
-                    continue;
-                }
-                landed_ops += 1;
                 match op {
+                    DirtyOp::MetadataSize { new_size } => {
+                        if !meta_barrier_intact || !mask.is_landed(idx) {
+                            meta_barrier_intact = false;
+                            continue;
+                        }
+                        landed_ops += 1;
+                        size = *new_size;
+                        trim_sectors_to_size(&mut sectors, size, sec_bytes as u64);
+                    }
                     DirtyOp::SectorWrite {
                         sector_idx,
-                        sec_off,
-                        bytes,
+                        sector,
                         write_end,
                     } => {
-                        let off = *sec_off as usize;
-                        let entry = sectors
-                            .entry(*sector_idx)
-                            .or_insert_with(|| Arc::from(vec![0u8; sec_bytes]));
-                        let mut owned = entry.to_vec();
-                        owned[off..off + bytes.len()].copy_from_slice(bytes);
-                        if let Some((corrupt_idx, xor_mask)) = mask.corrupt_tail() {
-                            if corrupt_idx == idx {
-                                for b in &mut owned[off..off + bytes.len()] {
+                        if !meta_barrier_intact || !mask.is_landed(idx) {
+                            continue;
+                        }
+                        landed_ops += 1;
+                        sectors.insert(*sector_idx, Arc::clone(sector));
+                        size = size.max(*write_end);
+                        last_landed_sector = Some(*sector_idx);
+                    }
+                }
+                if let Some((corrupt_idx, xor_mask)) = mask.corrupt_tail() {
+                    if corrupt_idx == idx {
+                        if let Some(sec_idx) = last_landed_sector.take() {
+                            if let Some(sec_arc) = sectors.get_mut(&sec_idx) {
+                                let mut corrupted = sec_arc.to_vec();
+                                for b in &mut corrupted {
                                     *b ^= xor_mask;
                                 }
+                                *sec_arc = Arc::from(corrupted);
                             }
                         }
-                        *entry = Arc::from(owned);
-                        size = size.max(*write_end);
-                    }
-                    DirtyOp::MetadataSize { new_size } => {
-                        size = *new_size;
                     }
                 }
             }
