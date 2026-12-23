@@ -138,3 +138,58 @@ fn ddmin_minimizes_torn_sector_mask_bits_and_sim_runner_explores_seeds() {
     // Out of 8 dirty sectors, minimal failing mask needs only 1 single out-of-order tail sector bit!
     assert_eq!(err.minimized.mask.landed_count(), 1);
 }
+
+#[test]
+fn regression_post_crash_recovery_shrink_replays_without_zero_op_collapse() {
+    let cfg = SimConfig {
+        sector_size: SectorSize::B512,
+        max_sectors: 128,
+        torn_policy: TornPolicy::AtomicSectorSubset,
+        require_parent_dir_sync: true,
+    };
+    let mut fs = SimFs::new(cfg, 55);
+    let root = fs.open_dir("/").unwrap();
+    let fd = fs.open("/db", OpenOpts::read_write_create()).unwrap();
+    fs.pwrite(fd, 0, b"durable-v1").unwrap();
+    fs.sync_all(fd).unwrap();
+    fs.sync_dir(root).unwrap();
+    fs.close(fd).unwrap();
+
+    // First power cut -> recovery opens existing /db WITHOUT create=true and writes v2 unsynced.
+    let (mut rec, _) = fs.crash_fork(0);
+    let rfd = rec
+        .open("/db", OpenOpts::new().read(true).write(true))
+        .unwrap();
+    rec.pwrite(rfd, 0, b"volatile-v2").unwrap();
+
+    // Find a second-crash seed that drops volatile-v2, then shrink `rec.trace()`.
+    let seed2 = (0..64u64)
+        .find(|&s| {
+            rec.crash_fork(s).0.read_file("/db").ok().as_deref() != Some(&b"volatile-v2"[..])
+        })
+        .expect("must find second crash dropping unsynced recovery write");
+
+    let min = shrink_failing_trace(&rec.trace().with_crash_seed(seed2), |crashed2| {
+        let got = crashed2.read_file("/db").map_err(|e| e.to_string())?;
+        if got == b"volatile-v2" {
+            Ok(())
+        } else {
+            Err(format!("recovery write lost: {got:?}"))
+        }
+    });
+
+    assert!(
+        !min.ops.is_empty(),
+        "ddmin must never collapse post-crash trace to 0 ops"
+    );
+    let decoded = OpTrace::decode(&min.trace.encode()).unwrap();
+    let replayed = decoded
+        .replay()
+        .expect("minimized post-crash trace must replay");
+    assert_eq!(replayed.read_file("/db").unwrap(), b"volatile-v2");
+    let (post2, _) = replayed.crash_fork_with_mask(decoded.crash_seed, decoded.crash_mask.unwrap());
+    assert_ne!(
+        post2.read_file("/db").ok().as_deref(),
+        Some(&b"volatile-v2"[..])
+    );
+}

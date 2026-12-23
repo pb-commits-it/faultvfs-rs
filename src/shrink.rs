@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use crate::geometry::{TornPolicy, TornSectorMask};
-use crate::trace::{OpKind, OpRecord, OpTrace};
+use crate::trace::{Error, OpKind, OpRecord, OpTrace};
 use crate::{DirId, FileId, SimConfig, SimFs};
 
 /// Minimized crash trace and sector-tear bitmask produced by [`shrink_failing_trace`].
@@ -17,6 +17,15 @@ pub struct MinimizedFailure {
     pub original_op_count: usize,
     pub original_landed_bits: usize,
     pub evaluations: usize,
+}
+
+/// Aggregate metrics from [`SimRunner::sweep_power_cuts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SweepStats {
+    pub cuts: u64,
+    pub total_landed_sector_ops: u64,
+    pub total_reverted_dentries: u64,
 }
 
 /// Failure report returned by [`SimRunner::explore`] or [`SimRunner::explore_stateful`].
@@ -134,6 +143,53 @@ impl SimRunner {
         }
         Ok(())
     }
+
+    /// Forks `cuts` seeded power cuts from a prepared pre-crash [`SimFs`], shrinking on failure.
+    pub fn sweep_power_cuts<C>(
+        &self,
+        pre_crash_fs: &SimFs,
+        cuts: u64,
+        mut check: C,
+    ) -> Result<SweepStats, ExplorationFailure>
+    where
+        C: FnMut(&SimFs, u64) -> Result<(), String>,
+    {
+        let mut stats = SweepStats::default();
+        for seed in 0..cuts {
+            let (crashed, receipt) = pre_crash_fs.crash_fork(seed);
+            stats.cuts += 1;
+            stats.total_landed_sector_ops += receipt.landed_sector_ops as u64;
+            stats.total_reverted_dentries += receipt.reverted_dentries as u64;
+            if check(&crashed, seed).is_err() {
+                let full_trace = pre_crash_fs.trace().with_crash_mask(seed, receipt.mask);
+                let minimized = shrink_failing_trace(&full_trace, |cand| check(cand, seed));
+                return Err(ExplorationFailure {
+                    failing_seed: seed,
+                    seeds_tested: seed + 1,
+                    minimized: Box::new(minimized),
+                });
+            }
+        }
+        Ok(stats)
+    }
+}
+
+/// Fallible variant of [`shrink_failing_trace`] returning `Err` if `trace` cannot replay or does not fail `check`.
+pub fn try_shrink_failing_trace<F>(trace: &OpTrace, mut check: F) -> Result<MinimizedFailure, Error>
+where
+    F: FnMut(&SimFs) -> Result<(), String>,
+{
+    let pre = trace.replay()?;
+    let (post, _) = match &trace.crash_mask {
+        Some(m) => pre.crash_fork_with_mask(trace.crash_seed, m.clone()),
+        None => pre.crash_fork(trace.crash_seed),
+    };
+    if check(&post).is_ok() {
+        return Err(Error::ReplayFailed(String::from(
+            "trace does not fail check after crash_fork",
+        )));
+    }
+    Ok(shrink_failing_trace(trace, check))
 }
 
 /// Minimizes a failing [`OpTrace`] via Zeller's `ddmin` across both operations and crash-mask bits.
@@ -144,9 +200,23 @@ where
     let original_op_count = trace.records.len();
     let mut evaluations = 0usize;
 
-    let orig_pre = trace
-        .replay()
-        .unwrap_or_else(|_| SimFs::new_untraced(trace.config.clone(), trace.root_seed));
+    let Ok(orig_pre) = trace.replay() else {
+        let fallback_mask = trace
+            .crash_mask
+            .clone()
+            .unwrap_or_else(|| TornSectorMask::new(Vec::new(), None));
+        return MinimizedFailure {
+            ops: trace.records.clone(),
+            trace: trace.clone(),
+            crash_seed: trace.crash_seed,
+            original_landed_bits: fallback_mask.landed_count(),
+            mask: fallback_mask,
+            failure_message: String::from("trace failed initial replay; returned unminimized"),
+            original_op_count,
+            evaluations: 0,
+        };
+    };
+
     evaluations += 1;
     let require_pre_ok = check(&orig_pre).is_ok();
 
@@ -155,80 +225,108 @@ where
         None => orig_pre.crash_fork(trace.crash_seed),
     };
     let original_landed_bits = orig_receipt.mask.landed_count();
-    let mut best_seed = trace.crash_seed;
-    let mut best_mask = orig_receipt.mask;
-    let mut best_msg = check(&orig_post)
-        .err()
-        .unwrap_or_else(|| String::from("invariant failed"));
+    let orig_all_dirty = orig_pre.all_dirty_origins();
+    let orig_origins = orig_pre.surviving_dirty_origins();
+    let mut origin_map: BTreeMap<(usize, u32), (bool, Option<u8>)> = BTreeMap::new();
+    for key in &orig_all_dirty {
+        origin_map.insert(*key, (false, None));
+    }
+    for (slot, (key, _)) in orig_origins.iter().enumerate() {
+        let landed = orig_receipt.mask.is_landed(slot);
+        let xor = orig_receipt
+            .mask
+            .corrupt_tail()
+            .and_then(|(ti, x)| (ti == slot).then_some(x));
+        origin_map.insert(*key, (landed, xor));
+    }
 
-    // Phase 1: Zeller ddmin over OpRecord sequence, preserving replay validity.
-    let min_ops = ddmin(trace.records.clone(), |cand_slice| {
-        let realized = realize_valid_ops(&trace.config, trace.root_seed, cand_slice)?;
-        if realized.len() >= cand_slice.len() && cand_slice.len() == original_op_count {
+    let crash_seed = trace.crash_seed;
+    let mut verified_ops = trace.records.clone();
+    let mut verified_mask = orig_receipt.mask.clone();
+    evaluations += 1;
+    let mut verified_msg = match check(&orig_post) {
+        Err(msg) => msg,
+        Ok(()) => {
+            let unmin = trace
+                .clone()
+                .with_crash_mask(crash_seed, verified_mask.clone());
+            return MinimizedFailure {
+                ops: verified_ops,
+                trace: unmin,
+                crash_seed,
+                mask: verified_mask,
+                failure_message: String::from("trace did not fail check; returned unminimized"),
+                original_op_count,
+                original_landed_bits,
+                evaluations,
+            };
+        }
+    };
+
+    // Phase 1: Zeller ddmin over original OpRecord indices, projecting exact original mask bits.
+    let initial_indices: Vec<usize> = (0..original_op_count).collect();
+    let _ = ddmin(initial_indices, |cand_indices| {
+        let (realized_indices, realized_ops, pre_fs) = realize_valid_indexed_ops(
+            &trace.config,
+            trace.root_seed,
+            &trace.records,
+            cand_indices,
+        )?;
+        if realized_indices.len() >= cand_indices.len() && cand_indices.len() == original_op_count {
             return None;
         }
-        let cand_trace = OpTrace::new(trace.config.clone(), trace.root_seed, realized.clone());
-        let pre_fs = cand_trace.replay().ok()?;
         if require_pre_ok {
             evaluations += 1;
             if check(&pre_fs).is_err() {
                 return None;
             }
         }
-        for step in 0..=16u64 {
-            let probe_seed = if step == 0 {
-                best_seed
-            } else {
-                trace.crash_seed.wrapping_add(step)
-            };
-            let (post_fs, receipt) = pre_fs.crash_fork(probe_seed);
-            evaluations += 1;
-            if let Err(msg) = check(&post_fs) {
-                best_seed = probe_seed;
-                best_mask = receipt.mask;
-                best_msg = msg;
-                return Some(realized);
-            }
-            if pre_fs.dirty_op_count_for_shrink() == 0 {
-                break;
-            }
+        let cand_origins = pre_fs.surviving_dirty_origins();
+        let proj_mask = project_mask(&cand_origins, &origin_map, trace.config.torn_policy);
+        let (post_fs, _) = pre_fs.crash_fork_with_mask(crash_seed, proj_mask.clone());
+        evaluations += 1;
+        if let Err(msg) = check(&post_fs) {
+            verified_ops = realized_ops;
+            verified_mask = proj_mask;
+            verified_msg = msg;
+            return Some(realized_indices);
         }
         None
     });
 
-    let canon_ops = canonicalize_handles(&min_ops);
-    let mut min_trace = OpTrace::new(trace.config.clone(), trace.root_seed, canon_ops.clone());
-    let min_pre = min_trace
-        .replay()
-        .unwrap_or_else(|_| SimFs::new_untraced(trace.config.clone(), trace.root_seed));
-
-    // Re-confirm failure mask on canonicalized minimal trace before Phase 2 bit minimization.
-    let total_dirty = min_pre.dirty_op_count_for_shrink();
-    if best_mask.len() != total_dirty
-        || check(&min_pre.crash_fork_with_mask(best_seed, best_mask.clone()).0).is_ok()
-    {
-        for step in 0..=16u64 {
-            let probe = if step == 0 {
-                best_seed
-            } else {
-                trace.crash_seed.wrapping_add(step)
-            };
-            let (post_fs, r) = min_pre.crash_fork(probe);
-            evaluations += 1;
-            if let Err(msg) = check(&post_fs) {
-                best_seed = probe;
-                best_mask = r.mask;
-                best_msg = msg;
-                break;
-            }
+    // Canonicalize FileId/DirId handles and verify replay + failure before accepting canonicalization.
+    let canon_candidate = canonicalize_handles(&verified_ops);
+    let canon_trace = OpTrace::new(
+        trace.config.clone(),
+        trace.root_seed,
+        canon_candidate.clone(),
+    );
+    let (mut final_ops, min_pre) = if let Ok(c_pre) = canon_trace.replay() {
+        let pre_ok = !require_pre_ok || check(&c_pre).is_ok();
+        let (c_post, _) = c_pre.crash_fork_with_mask(crash_seed, verified_mask.clone());
+        evaluations += 1 + usize::from(require_pre_ok);
+        if pre_ok && check(&c_post).is_err() {
+            (canon_candidate, c_pre)
+        } else {
+            let fallback_trace =
+                OpTrace::new(trace.config.clone(), trace.root_seed, verified_ops.clone());
+            let f_pre = fallback_trace.replay().expect("verified_ops must replay");
+            (verified_ops, f_pre)
         }
-    }
+    } else {
+        let fallback_trace =
+            OpTrace::new(trace.config.clone(), trace.root_seed, verified_ops.clone());
+        let f_pre = fallback_trace.replay().expect("verified_ops must replay");
+        (verified_ops, f_pre)
+    };
 
     // Phase 2: Minimize set bits in TornSectorMask while respecting TornPolicy invariants.
+    let cand_origins = min_pre.surviving_dirty_origins();
+    let total_dirty = cand_origins.len();
     match trace.config.torn_policy {
         TornPolicy::AtomicSectorSubset => {
-            let set_indices = best_mask.set_bit_indices();
-            let min_set = ddmin(set_indices, |kept_indices| {
+            let set_indices = verified_mask.set_bit_indices();
+            let _ = ddmin(set_indices, |kept_indices| {
                 let mut bits = vec![false; total_dirty];
                 for &idx in kept_indices {
                     if idx < total_dirty {
@@ -236,77 +334,148 @@ where
                     }
                 }
                 let cand_mask = TornSectorMask::new(bits, None);
-                let (post_fs, _) = min_pre.crash_fork_with_mask(best_seed, cand_mask.clone());
+                let (post_fs, _) = min_pre.crash_fork_with_mask(crash_seed, cand_mask.clone());
                 evaluations += 1;
                 if let Err(msg) = check(&post_fs) {
-                    best_mask = cand_mask;
-                    best_msg = msg;
+                    verified_mask = cand_mask;
+                    verified_msg = msg;
                     Some(kept_indices.to_vec())
                 } else {
                     None
                 }
             });
-            let mut final_bits = vec![false; total_dirty];
-            for idx in min_set {
-                if idx < total_dirty {
-                    final_bits[idx] = true;
-                }
-            }
-            best_mask = TornSectorMask::new(final_bits, None);
         }
         TornPolicy::PrefixSectorsOnly => {
-            let cur_k = best_mask.landed_count();
+            let cur_k = verified_mask.landed_count();
             for k in 0..cur_k {
                 let mut bits = vec![false; total_dirty];
                 bits[..k].fill(true);
                 let cand_mask = TornSectorMask::new(bits, None);
-                let (post_fs, _) = min_pre.crash_fork_with_mask(best_seed, cand_mask.clone());
+                let (post_fs, _) = min_pre.crash_fork_with_mask(crash_seed, cand_mask.clone());
                 evaluations += 1;
                 if let Err(msg) = check(&post_fs) {
-                    best_mask = cand_mask;
-                    best_msg = msg;
+                    verified_mask = cand_mask;
+                    verified_msg = msg;
                     break;
                 }
             }
         }
         TornPolicy::CorruptFinalTornSector(raw_xor) => {
             let eff = if raw_xor == 0 { 0xFF } else { raw_xor };
-            let cur_len = best_mask.landed_count();
-            for torn_idx in 0..cur_len.min(total_dirty) {
+            let cur_len = verified_mask.landed_count();
+            for (torn_idx, &(_, is_write)) in cand_origins
+                .iter()
+                .enumerate()
+                .take(cur_len.min(total_dirty))
+            {
+                if !is_write {
+                    continue;
+                }
                 let mut bits = vec![false; total_dirty];
                 bits[..=torn_idx].fill(true);
                 let cand_mask = TornSectorMask::new(bits, Some((torn_idx, eff)));
-                let (post_fs, _) = min_pre.crash_fork_with_mask(best_seed, cand_mask.clone());
+                let (post_fs, _) = min_pre.crash_fork_with_mask(crash_seed, cand_mask.clone());
                 evaluations += 1;
                 if let Err(msg) = check(&post_fs) {
-                    best_mask = cand_mask;
-                    best_msg = msg;
+                    verified_mask = cand_mask;
+                    verified_msg = msg;
                     break;
                 }
             }
         }
     }
 
-    min_trace = min_trace.with_crash_mask(best_seed, best_mask.clone());
+    // Final end-to-end verification before returning.
+    let final_trace = OpTrace::new(trace.config.clone(), trace.root_seed, final_ops.clone())
+        .with_crash_mask(crash_seed, verified_mask.clone());
+    if let Ok(re_pre) = final_trace.replay() {
+        let (re_post, _) = re_pre.crash_fork_with_mask(crash_seed, verified_mask.clone());
+        if let Err(msg) = check(&re_post) {
+            verified_msg = msg;
+        } else {
+            final_ops = trace.records.clone();
+            verified_mask = orig_receipt.mask;
+        }
+    }
+    let out_trace = OpTrace::new(trace.config.clone(), trace.root_seed, final_ops.clone())
+        .with_crash_mask(crash_seed, verified_mask.clone());
     MinimizedFailure {
-        ops: canon_ops,
-        trace: min_trace,
-        crash_seed: best_seed,
-        mask: best_mask,
-        failure_message: best_msg,
+        ops: final_ops,
+        trace: out_trace,
+        crash_seed,
+        mask: verified_mask,
+        failure_message: verified_msg,
         original_op_count,
         original_landed_bits,
         evaluations,
     }
 }
 
-fn realize_valid_ops(cfg: &SimConfig, root_seed: u64, slice: &[OpRecord]) -> Option<Vec<OpRecord>> {
+fn project_mask(
+    cand_origins: &[((usize, u32), bool)],
+    origin_map: &BTreeMap<(usize, u32), (bool, Option<u8>)>,
+    policy: TornPolicy,
+) -> TornSectorMask {
+    let total = cand_origins.len();
+    let mut bits = vec![false; total];
+    let mut tail: Option<(usize, u8)> = None;
+    for (i, (key, is_write)) in cand_origins.iter().enumerate() {
+        if let Some(&(landed, xor_opt)) = origin_map.get(key) {
+            bits[i] = landed;
+            if *is_write {
+                if let Some(xor) = xor_opt {
+                    tail = Some((i, xor));
+                }
+            }
+        } else {
+            // Op was already flushed to BlockDisk via sync_all/sync_data before crash in the original run.
+            bits[i] = true;
+        }
+    }
+    match policy {
+        TornPolicy::AtomicSectorSubset => TornSectorMask::new(bits, None),
+        TornPolicy::PrefixSectorsOnly => {
+            let prefix_len = bits.iter().take_while(|&&b| b).count();
+            let mut pbits = vec![false; total];
+            pbits[..prefix_len].fill(true);
+            TornSectorMask::new(pbits, None)
+        }
+        TornPolicy::CorruptFinalTornSector(raw_xor) => {
+            let eff = if raw_xor == 0 { 0xFF } else { raw_xor };
+            if let Some((ti, xor)) = tail {
+                let mut cbits = vec![false; total];
+                cbits[..=ti].fill(true);
+                TornSectorMask::new(cbits, Some((ti, xor)))
+            } else if let Some(last_landed_write) = cand_origins
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, &(_, w))| (bits[i] && w).then_some(i))
+            {
+                let mut cbits = vec![false; total];
+                cbits[..=last_landed_write].fill(true);
+                TornSectorMask::new(cbits, Some((last_landed_write, eff)))
+            } else {
+                TornSectorMask::new(vec![false; total], None)
+            }
+        }
+    }
+}
+
+fn realize_valid_indexed_ops(
+    cfg: &SimConfig,
+    root_seed: u64,
+    all_records: &[OpRecord],
+    indices: &[usize],
+) -> Option<(Vec<usize>, Vec<OpRecord>, SimFs)> {
     let mut fs = SimFs::new_untraced(cfg.clone(), root_seed);
     let mut open_files = BTreeSet::new();
     let mut open_dirs = BTreeSet::new();
-    let mut out = Vec::with_capacity(slice.len());
+    let mut out_indices = Vec::with_capacity(indices.len());
+    let mut out_ops = Vec::with_capacity(indices.len());
 
-    for rec in slice {
+    for &orig_idx in indices {
+        let rec = all_records.get(orig_idx)?;
         match &rec.kind {
             OpKind::Pwrite { fd, .. }
             | OpKind::SetLen { fd, .. }
@@ -322,8 +491,22 @@ fn realize_valid_ops(cfg: &SimConfig, root_seed: u64, slice: &[OpRecord]) -> Opt
             }
             _ => {}
         }
-        let ok = fs.apply_replayed_op(&rec.kind);
+        // Snapshot pre-step SimFs if op is multi-step (`CreateDir { all: true }`) or expected_ok == false,
+        // so any mismatched outcome rolls back cleanly with zero residual mutation.
+        let backup = if matches!(rec.kind, OpKind::CreateDir { all: true, .. }) || !rec.expected_ok
+        {
+            Some((fs.clone(), open_files.clone(), open_dirs.clone()))
+        } else {
+            None
+        };
+        fs.set_current_op_idx(orig_idx);
+        let ok = fs.apply_replayed_op(&rec.kind, rec.expected_ok);
         if ok != rec.expected_ok {
+            if let Some((prev_fs, prev_f, prev_d)) = backup {
+                fs = prev_fs;
+                open_files = prev_f;
+                open_dirs = prev_d;
+            }
             continue;
         }
         match &rec.kind {
@@ -339,11 +522,17 @@ fn realize_valid_ops(cfg: &SimConfig, root_seed: u64, slice: &[OpRecord]) -> Opt
             OpKind::CloseDir { dir } if ok => {
                 open_dirs.remove(dir);
             }
+            OpKind::Crash { .. } if ok => {
+                open_files.clear();
+                open_dirs.clear();
+            }
             _ => {}
         }
-        out.push(rec.clone());
+        fs.push_trace_record(rec.clone());
+        out_indices.push(orig_idx);
+        out_ops.push(rec.clone());
     }
-    Some(out)
+    Some((out_indices, out_ops, fs))
 }
 
 fn canonicalize_handles(ops: &[OpRecord]) -> Vec<OpRecord> {
@@ -397,6 +586,15 @@ fn canonicalize_handles(ops: &[OpRecord]) -> Vec<OpRecord> {
             OpKind::SyncDir { dir } => OpKind::SyncDir {
                 dir: dir_map.get(dir).copied().unwrap_or(*dir),
             },
+            OpKind::Crash { crash_seed, mask } => {
+                file_map.clear();
+                dir_map.clear();
+                next_id = 1;
+                OpKind::Crash {
+                    crash_seed: *crash_seed,
+                    mask: mask.clone(),
+                }
+            }
             other => other.clone(),
         };
         out.push(OpRecord {
