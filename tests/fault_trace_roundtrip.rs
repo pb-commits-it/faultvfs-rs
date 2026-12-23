@@ -80,13 +80,14 @@ fn fvfs_v1_binary_trace_wire_layout_replay_identity_and_bitflip_rejection() {
     let flags = u16::from_le_bytes([wire[6], wire[7]]);
     assert_eq!(flags & 1, 1); // require_parent_dir_sync = true
     assert_eq!((flags >> 1) & 0b11, 2); // CorruptFinalTornSector
-    assert_eq!((flags >> 8) as u8, 0x3C);
+    assert_eq!(flags >> 3, 0);
     assert_eq!(
         u64::from_le_bytes(wire[8..16].try_into().unwrap()),
         0x0102_0304_0506_0708
     );
 
     let decoded = OpTrace::decode(&wire).expect("decode valid FVFS\\x01");
+    assert_eq!(decoded.config, fs.config().clone());
     assert_eq!(decoded.encode(), wire);
     let replayed = decoded.replay().expect("replay trace");
     assert_eq!(
@@ -138,4 +139,56 @@ fn fvfs_v1_binary_trace_wire_layout_replay_identity_and_bitflip_rejection() {
         OpTrace::decode(&huge_cnt),
         Err(Error::RecordLimitExceeded(16_777_217))
     );
+}
+
+#[test]
+fn regression_max_sectors_enospc_crash_seed_and_bidirectional_replay() {
+    let mut fs = SimFs::new(
+        SimConfig {
+            sector_size: SectorSize::B512,
+            max_sectors: 2,
+            torn_policy: TornPolicy::AtomicSectorSubset,
+            require_parent_dir_sync: false,
+        },
+        99,
+    );
+    fs.clock().advance_ns(50_000);
+    let fd = fs.open("/q", OpenOpts::read_write_create()).unwrap();
+    assert_eq!(
+        fs.pwrite(fd, 0, &[1u8; 2048]).unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    assert_eq!(fs.file_len("/q").unwrap(), 0);
+
+    let trace_in = fs.trace().with_crash_seed(4242);
+    let decoded = OpTrace::decode(&trace_in.encode()).unwrap();
+    assert_eq!(decoded.config.max_sectors, 2);
+    assert_eq!(decoded.crash_seed, 4242);
+    let replayed = decoded.replay().unwrap();
+    assert_eq!(replayed.file_len("/q").unwrap(), 0);
+    assert_eq!(replayed.clock().now_ns(), fs.clock().now_ns());
+
+    // Bidirectional expected_ok check: mutating max_sectors so failed op succeeds must fail replay!
+    let mut tampered = decoded.clone();
+    tampered.config.max_sectors = 64;
+    assert!(matches!(tampered.replay(), Err(Error::ReplayFailed(_))));
+}
+
+#[test]
+fn regression_rename_updates_open_fd_eio_on_sync_and_clears_replaced_inode_path() {
+    let mut fs = SimFs::new(SimConfig::default(), 7);
+    let old_fd = fs.open("/kv.db", OpenOpts::read_write_create()).unwrap();
+    fs.pwrite(old_fd, 0, b"v1-old").unwrap();
+
+    // Open /kv.tmp, write dirty bytes, and rename to /kv.db while tmp_fd remains open.
+    let tmp_fd = fs.open("/kv.tmp", OpenOpts::read_write_create()).unwrap();
+    fs.pwrite(tmp_fd, 0, b"v2-new").unwrap();
+    fs.rename("/kv.tmp", "/kv.db").unwrap();
+
+    fs.set_schedule(FaultSchedule::new().with_rule(FaultRule::eio_on_sync("/kv.db", (0, 4096))));
+    // Replaced orphan inode `old_fd` no longer lives at `/kv.db`, so its sync succeeds:
+    fs.sync_all(old_fd)
+        .expect("replaced unlinked inode must not match /kv.db path rule");
+    // Renamed `tmp_fd` now resolves to `/kv.db`, so `eio_on_sync("/kv.db")` triggers EIO:
+    assert_eq!(fs.sync_all(tmp_fd).unwrap_err().kind(), ErrorKind::Other);
 }

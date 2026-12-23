@@ -40,14 +40,12 @@
   <!-- Left Column: Crash & Torn-Sector Architecture -->
   <text x="44" y="132" class="mono ink" font-size="12" font-weight="600">01 / VOLATILE PAGE CACHE VS. COMMITTED BLOCK DISK</text>
 
-  <!-- Live VFS Box -->
   <rect x="44" y="146" width="520" height="162" class="card"/>
   <text x="60" y="170" class="sans ink" font-size="14" font-weight="600">Pre-Crash Live VFS (Read-Your-Own-Writes)</text>
   <text x="548" y="170" class="mono muted" font-size="11" text-anchor="end">SimFs + SimClock (atomic ns)</text>
 
   <rect x="60" y="182" width="488" height="62" class="subcard"/>
-  <text x="72" y="200" class="mono ink" font-size="11">DirtyWriteQueue: 4 KiB pwrite -&gt; 8 x 512 B physical sector ops</text>
-  <!-- 8 sector cells in DirtyWriteQueue -->
+  <text x="72" y="200" class="mono ink" font-size="11">DirtyWriteQueue: 4 KiB pwrite -&gt; 8 x 512 B full-sector snapshots</text>
   <g transform="translate(72, 209)">
     <rect x="0" y="0" width="52" height="24" class="sec-ok"/><text x="26" y="16" class="mono" fill="#EDEBE6" font-size="10" text-anchor="middle">S0:1</text>
     <rect x="58" y="0" width="52" height="24" class="sec-drop"/><text x="84" y="16" class="mono ink" font-size="10" text-anchor="middle">S1:0</text>
@@ -76,16 +74,16 @@
   <rect x="44" y="366" width="520" height="148" class="card"/>
   <text x="60" y="390" class="sans ink" font-size="14" font-weight="600">Post-Crash Forked BlockDisk &amp; Zeller ddmin Shrinker</text>
   <text x="60" y="412" class="mono ink" font-size="11">1. Committed Arc&lt;[u8]&gt; sectors cloned in O(sectors) refcount ops (0 false loss)</text>
-  <text x="60" y="432" class="mono cyano" font-size="11">2. Out-of-order subset {S0, S2, S5} + XOR tail {S7} materialized into disk</text>
-  <text x="60" y="452" class="mono vermilion" font-size="11">3. Unsynced "/kv.db" rename reverts to v1; orphan inodes reaped by fsck</text>
+  <text x="60" y="432" class="mono cyano" font-size="11">2. Out-of-order subset {S0, S2, S5} + full-sector XOR tear {S7} materialized</text>
+  <text x="60" y="452" class="mono vermilion" font-size="11">3. Unsynced "/kv.db" rename reverts to v0; orphan inodes reaped by fsck</text>
   <rect x="60" y="466" width="488" height="36" class="subcard"/>
-  <text x="72" y="488" class="mono ink" font-size="11">ddmin: 500 ops -&gt; 3 ops + 1 mask bit in 1.14 ms (100% replay-valid FVFS\x01)</text>
+  <text x="72" y="488" class="mono ink" font-size="11">ddmin: 500 ops -&gt; 3 ops in 0.675 ms (self-contained replay-valid FVFS\x01)</text>
 
   <!-- Wire Strip -->
   <rect x="44" y="528" width="520" height="72" class="subcard"/>
   <text x="60" y="548" class="mono ink" font-size="11" font-weight="600">FVFS\x01 BINARY TRACE LAYOUT (LITTLE-ENDIAN, CASTAGNOLI CRC-32C)</text>
-  <text x="60" y="568" class="mono muted" font-size="10">[0..4 "FVFS"][4 ver=1][5 shift=9|12][6..8 flags][8..16 seed][16..20 count&lt;=16M]</text>
-  <text x="60" y="586" class="mono muted" font-size="10">[20..N frames: tag:u8 | fd_ok:u32 | off:u64 | len:u32 | pay_crc32c:u32][N..N+4 crc32c]</text>
+  <text x="60" y="568" class="mono muted" font-size="10">[0..4 "FVFS"][4 ver=1][5 shift=9|12][6..8 flags:0..3][8..16 seed][16..20 count&lt;=16M]</text>
+  <text x="60" y="586" class="mono muted" font-size="10">[20..N frames: tag_ok:u8 | fd:u32 | off:u64 | len:u32 | pay_crc32c:u32][N..N+4 crc32c]</text>
 
   <!-- Vertical Divider -->
   <line x1="592" y1="104" x2="592" y2="616" class="hairline"/>
@@ -93,10 +91,9 @@
   <!-- Right Column: Measured Throughput & Trophy Case -->
   <text x="616" y="132" class="mono ink" font-size="12" font-weight="600">02 / MEASURED THROUGHPUT (1 THREAD CPU, RYZEN 7 9700X; GPU: NOT MEASURED)</text>
 
-  <!-- Hero Bar Chart: Cuts/sec starting at 0 -->
   <rect x="616" y="146" width="540" height="206" class="card"/>
   <text x="634" y="170" class="sans ink" font-size="14" font-weight="600">Single-Thread Power-Cut Rate (cuts / second, axis starts at 0)</text>
-  <text x="634" y="188" class="mono muted" font-size="10">Criterion n = 100 samples (10k iters, 95% CI) &amp; 100,000-cut release WAL sweep</text>
+  <text x="634" y="188" class="mono muted" font-size="10">Criterion n = 100 samples (10k iters, 95% CI) &amp; 100-workload x 1k-seed WAL sweep</text>
 
   <!-- Axis gridlines: 0, 500k, 1.0M, 1.5M, 2.0M mapped across x=780..1120 (340 px) -->
   <g class="mono muted" font-size="10">
@@ -112,23 +109,23 @@
     <text x="1120" y="330" text-anchor="middle">2.0M/s</text>
   </g>
 
-  <!-- Bar 1: crash_fork kernel = 1.6645M/s -> width = (1.6645/2.0)*340 = 283 px -->
+  <!-- Bar 1: crash_fork kernel = 1.4568M/s -> width = (1.4568/2.0)*340 = 248 px -->
   <text x="634" y="228" class="mono ink" font-size="11">crash_fork kernel</text>
-  <text x="634" y="242" class="mono muted" font-size="10">600.8 ns / cut</text>
-  <rect x="780" y="214" width="283" height="26" class="sec-ok"/>
-  <!-- 95% CIwhisker [1.654M, 1.675M] -> x=1061..1065 -->
-  <line x1="1061" y1="227" x2="1065" y2="227" stroke="#1B1B22" stroke-width="2"/>
-  <text x="1071" y="231" class="mono ink" font-size="11" font-weight="600">1.66M/s</text>
+  <text x="634" y="242" class="mono muted" font-size="10">686.4 ns / cut</text>
+  <rect x="780" y="214" width="248" height="26" class="sec-ok"/>
+  <!-- 95% CI whisker [1.437M, 1.474M] -> x=1024..1031 -->
+  <line x1="1024" y1="227" x2="1031" y2="227" stroke="#1B1B22" stroke-width="2"/>
+  <text x="1037" y="231" class="mono ink" font-size="11" font-weight="600">1.46M/s</text>
 
-  <!-- Bar 2: Full HardenedCrcWal crash + CRC recovery = 232,686/s -> width = (0.2327/2.0)*340 = 40 px -->
+  <!-- Bar 2: Full HardenedCrcWal 100 workloads x 1000 seeds = 165,975/s -> width = (0.1660/2.0)*340 = 28 px -->
   <text x="634" y="272" class="mono ink" font-size="11">HardenedCrcWal</text>
-  <text x="634" y="286" class="mono muted" font-size="10">100k cuts: 0.430 s</text>
-  <rect x="780" y="258" width="40" height="26" class="sec-ok"/>
-  <text x="828" y="275" class="mono ink" font-size="11" font-weight="600">232.7k/s (full WAL CRC recovery)</text>
+  <text x="634" y="286" class="mono muted" font-size="10">100k cuts: 0.603 s</text>
+  <rect x="780" y="258" width="28" height="26" class="sec-ok"/>
+  <text x="816" y="275" class="mono ink" font-size="11" font-weight="600">166.0k/s (100 WAL workloads + CRC)</text>
 
-  <!-- Spec Gate Marker at 50k/s (100k in 2.0 s) -> width = (0.05/2.0)*340 = 8.5 px -->
+  <!-- Spec Gate Marker at 50k/s (100k in 2.0 s) -> width = 8.5 px -->
   <line x1="789" y1="204" x2="789" y2="314" stroke="#D8432A" stroke-width="1.5" stroke-dasharray="3 3"/>
-  <text x="795" y="308" class="mono vermilion" font-size="10">50k/s gate (100k &lt; 2.0 s) — 4.6x headroom</text>
+  <text x="795" y="308" class="mono vermilion" font-size="10">50k/s gate (100k &lt; 2.0 s) — 3.3x headroom</text>
 
   <!-- Trophy Case Table -->
   <text x="616" y="380" class="mono ink" font-size="12" font-weight="600">03 / STORAGE BUG TROPHY CASE &amp; ZELLER DDMIN RESULTS</text>
@@ -140,30 +137,27 @@
   <text x="1045" y="418" class="mono muted" font-size="11">VERDICT</text>
   <line x1="632" y1="428" x2="1140" y2="428" class="rule"/>
 
-  <!-- Row 1 -->
   <text x="632" y="452" class="mono ink" font-size="11" font-weight="600">NaiveRenameKv</text>
-  <text x="632" y="467" class="sans muted" font-size="11">sync_all(tmp) + rename without sync_dir</text>
-  <text x="850" y="456" class="mono ink" font-size="12">1</text>
+  <text x="632" y="467" class="sans muted" font-size="11">Fast-path rename skipping sync_dir (1-in-5)</text>
+  <text x="850" y="456" class="mono ink" font-size="12">2</text>
   <text x="945" y="456" class="mono ink" font-size="12">30 -&gt; 3 ops</text>
   <text x="1045" y="456" class="mono vermilion" font-size="11" font-weight="600">CAUGHT</text>
   <line x1="632" y1="478" x2="1140" y2="478" class="hairline"/>
 
-  <!-- Row 2 -->
   <text x="632" y="502" class="mono ink" font-size="11" font-weight="600">ZeroTerminatedWal</text>
   <text x="632" y="517" class="sans muted" font-size="11">Zero-extended log without frame CRC</text>
-  <text x="850" y="506" class="mono ink" font-size="12">1</text>
-  <text x="945" y="506" class="mono ink" font-size="12">19 -&gt; 4 ops</text>
+  <text x="850" y="506" class="mono ink" font-size="12">32</text>
+  <text x="945" y="506" class="mono ink" font-size="12">19 -&gt; 5 ops</text>
   <text x="1045" y="506" class="mono vermilion" font-size="11" font-weight="600">CAUGHT (1 bit)</text>
   <line x1="632" y1="528" x2="1140" y2="528" class="hairline"/>
 
-  <!-- Row 3 -->
   <text x="632" y="552" class="mono ink" font-size="11" font-weight="600">HardenedCrcWal</text>
-  <text x="632" y="567" class="sans muted" font-size="11">CRC-32C + length + sync_all + sync_dir</text>
+  <text x="632" y="567" class="sans muted" font-size="11">Sector-padded CRC-32C + sync_all + sync_dir</text>
   <text x="850" y="556" class="mono ink" font-size="12">100,000</text>
   <text x="945" y="556" class="mono muted" font-size="12">0 failures</text>
   <text x="1045" y="556" class="mono cyano" font-size="11" font-weight="600">0 VIOLATIONS</text>
 
-  <text x="632" y="590" class="mono muted" font-size="10">ddmin 500-op shrink latency: 1.14 ms mean (95% CI [1.07, 1.22] ms, n = 100)</text>
+  <text x="632" y="590" class="mono muted" font-size="10">ddmin 500-op shrink latency: 0.675 ms mean (95% CI [0.645, 0.709] ms, n = 100)</text>
 
   <!-- Footer -->
   <line x1="20" y1="616" x2="1180" y2="616" class="rule"/>

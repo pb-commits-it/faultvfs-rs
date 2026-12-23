@@ -3,6 +3,14 @@ use std::io::{self, ErrorKind};
 use crate::geometry::canonicalize_path;
 
 /// Deterministic storage fault rule evaluated by [`FaultSchedule`].
+///
+/// ### Open-FD Path-Matching Semantics Across `rename` and `unlink`
+/// Path-targeted rules (`Eio` and `TornSector`) match the **current live canonical namespace path**
+/// associated with an open [`crate::FileId`]:
+/// - Renaming `from -> to` updates any open file descriptors bound to `from` on the moved inode so
+///   subsequent `pwrite`, `sync_data`, and `sync_all` calls match rules targeting `to`.
+/// - Any open file descriptors bound to a replaced destination inode (or an `unlink`ed inode whose
+///   `nlink` drops to `0`) become anonymous unlinked handles and no longer match path rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FaultRule {

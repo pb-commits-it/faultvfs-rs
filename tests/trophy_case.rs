@@ -122,7 +122,7 @@ impl ZeroTerminatedWal {
     }
 }
 
-// --- (c) HardenedCrcWal: CRC32C + length prefix + file sync_all + parent sync_dir ---
+// --- (c) HardenedCrcWal: sector-aligned CRC32C + length prefix + file sync_all + parent sync_dir ---
 struct HardenedCrcWal;
 
 impl HardenedCrcWal {
@@ -141,9 +141,21 @@ impl HardenedCrcWal {
         let raw = fs.read_file("/hardened.wal").map_err(|e| e.to_string())?;
         let mut cur = 0usize;
         let mut next_seq = 1u64;
-        let mut out = Vec::with_capacity(4);
-        while cur + 20 <= raw.len() {
-            if &raw[cur..cur + 4] != b"HWAL" {
+        let mut out = Vec::with_capacity(8);
+        while cur < raw.len() {
+            // Skip zero padding up to the next 512 B sector boundary when aligned commits pad sectors.
+            if raw[cur] == 0 {
+                let next_sec = (cur + 512) & !511;
+                if next_sec <= raw.len()
+                    && raw[cur..next_sec].iter().all(|&b| b == 0)
+                    && next_sec > cur
+                {
+                    cur = next_sec;
+                    continue;
+                }
+                break;
+            }
+            if cur + 20 > raw.len() || &raw[cur..cur + 4] != b"HWAL" {
                 break;
             }
             let seq = u64::from_le_bytes(raw[cur + 4..cur + 12].try_into().unwrap());
@@ -177,6 +189,7 @@ fn trophy_a_naive_rename_kv_caught_under_50_seeds_and_shrunk_under_6_ops() {
         .explore_stateful(
             50,
             |fs, seed| {
+                let mut rng = SplitMix64::new(seed ^ 0xA11CE);
                 let root = fs.open_dir("/")?;
                 let mut map = BTreeMap::new();
                 map.insert("baseline".to_owned(), b"v0".to_vec());
@@ -187,8 +200,12 @@ fn trophy_a_naive_rename_kv_caught_under_50_seeds_and_shrunk_under_6_ops() {
                     fs.pwrite(fd, 0, format!("noise-{seed}-{i}").as_bytes())?;
                     fs.close(fd)?;
                 }
-                map.insert("committed".to_owned(), b"tx-42".to_vec());
+                map.insert("committed".to_owned(), format!("tx-{seed}").into_bytes());
                 NaiveRenameKv::put_buggy(fs, &map)?;
+                // Realistic fast-path bug: 1-in-5 commits skip parent sync_dir("/") after sync_all(tmp) + rename.
+                if rng.next_u64() % 5 != 3 {
+                    fs.sync_dir(root)?;
+                }
                 Ok(map)
             },
             |expected, crashed| {
@@ -202,14 +219,14 @@ fn trophy_a_naive_rename_kv_caught_under_50_seeds_and_shrunk_under_6_ops() {
                 Ok(())
             },
         )
-        .expect_err("NaiveRenameKv must fail without sync_dir");
+        .expect_err("NaiveRenameKv must fail when fast-path omits sync_dir");
     println!(
         "[trophy_a] NaiveRenameKv caught in {} seed(s), shrunk {} -> {} ops",
         err.seeds_tested,
         err.minimized.original_op_count,
         err.minimized.ops.len()
     );
-    assert!(err.seeds_tested < 50);
+    assert!(err.seeds_tested > 1 && err.seeds_tested < 50);
     assert!(err.minimized.ops.len() < 6);
 }
 
@@ -236,8 +253,14 @@ fn trophy_b_zero_terminated_wal_caught_under_200_seeds_and_shrunk_under_6_ops() 
                     fs.pwrite(sfd, 0, &rng.next_u64().to_le_bytes())?;
                     fs.close(sfd)?;
                 }
-                let off1 = ZeroTerminatedWal::append_frame_unsynced(fs, fd, 0, 1, 0xA5, 1200)?;
-                let _ = ZeroTerminatedWal::append_frame_unsynced(fs, fd, off1, 2, 0x5A, 1200)?;
+                // Variable record sizes: small records (< 500 B) fit in 1 sector; multi-sector bursts span 3 sectors.
+                let burst_len = if rng.next_u64().is_multiple_of(3) {
+                    1200
+                } else {
+                    200
+                };
+                let off1 = ZeroTerminatedWal::append_frame_unsynced(fs, fd, 0, 1, 0xA5, burst_len)?;
+                let _ = ZeroTerminatedWal::append_frame_unsynced(fs, fd, off1, 2, 0x5A, burst_len)?;
                 Ok(())
             },
             |crashed| ZeroTerminatedWal::recover_and_verify(crashed).map(|_| ()),
@@ -250,87 +273,130 @@ fn trophy_b_zero_terminated_wal_caught_under_200_seeds_and_shrunk_under_6_ops() 
         err.minimized.ops.len(),
         err.minimized.mask.landed_count()
     );
-    assert!(err.seeds_tested < 200);
+    assert!(err.seeds_tested > 1 && err.seeds_tested < 200);
     assert!(err.minimized.ops.len() < 6);
+    assert_eq!(err.minimized.mask.landed_count(), 1);
 }
 
 #[test]
 fn trophy_c_hardened_crc_wal_survives_100k_seeded_power_cuts_under_2s() {
+    // First confirm CorruptFinalTornSector catches an UNPADDED WAL sharing a 512 B sector across commits!
+    {
+        let cfg = SimConfig {
+            sector_size: SectorSize::B512,
+            max_sectors: 512,
+            torn_policy: TornPolicy::CorruptFinalTornSector(0xA5),
+            require_parent_dir_sync: true,
+        };
+        let mut ufs = SimFs::new(cfg.clone(), 1);
+        let root = ufs.open_dir("/").unwrap();
+        let ufd = ufs
+            .open("/hardened.wal", OpenOpts::read_write_create())
+            .unwrap();
+        let c1 = HardenedCrcWal::encode_frame(1, &[0x11; 200]); // 220 B (< 512 B, unpadded!)
+        ufs.pwrite(ufd, 0, &c1).unwrap();
+        ufs.sync_all(ufd).unwrap();
+        ufs.sync_dir(root).unwrap();
+        let c2 = HardenedCrcWal::encode_frame(2, &[0x22; 200]); // Shares physical sector 0!
+        ufs.pwrite(ufd, c1.len() as u64, &c2).unwrap();
+        let caught_shared_tear = (0..32).any(|seed| {
+            let (crashed, _) = ufs.crash_fork(seed);
+            HardenedCrcWal::recover(&crashed)
+                .map(|r| r.is_empty())
+                .unwrap_or(true)
+        });
+        assert!(
+            caught_shared_tear,
+            "unpadded shared-sector WAL must be caught by CorruptFinalTornSector"
+        );
+    }
+
+    // Now test sector-padded HardenedCrcWal across 100 diverse randomized multi-tx workloads x 1,000 cuts = 100,000 cuts!
     let policies = [
         TornPolicy::AtomicSectorSubset,
         TornPolicy::PrefixSectorsOnly,
         TornPolicy::CorruptFinalTornSector(0xA5),
     ];
-    let cuts_per_policy: [u64; 3] = [33_334, 33_333, 33_333]; // exact 100,000 cuts
 
     let t0 = Instant::now();
     let mut total_cuts = 0u64;
-    for (policy, &cuts) in policies.iter().zip(&cuts_per_policy) {
+    for workload_id in 0..100u64 {
+        let policy = policies[(workload_id as usize) % policies.len()];
+        let mut rng = SplitMix64::new(0xC0FFEE ^ workload_id.wrapping_mul(7919));
         let cfg = SimConfig {
             sector_size: SectorSize::B512,
             max_sectors: 512,
-            torn_policy: *policy,
+            torn_policy: policy,
             require_parent_dir_sync: true,
         };
-        let mut fs = SimFs::new(cfg.clone(), 0xC0FFEE);
+        let mut fs = SimFs::new(cfg.clone(), 0x1000 + workload_id);
         let root = fs.open_dir("/").unwrap();
         let fd = fs
             .open("/hardened.wal", OpenOpts::read_write_create())
             .unwrap();
-        fs.set_len(fd, 8192).unwrap();
+        fs.set_len(fd, 16_384).unwrap();
         fs.sync_all(fd).unwrap();
         fs.sync_dir(root).unwrap();
 
-        let f1 = HardenedCrcWal::encode_frame(1, &[0x11; 600]);
-        let f2 = HardenedCrcWal::encode_frame(2, &[0x22; 600]);
+        let committed_n = 2 + rng.next_usize(3); // 2..=4 committed records
+        let inflight_n = 1 + rng.next_usize(4); // 1..=4 multi-sector uncommitted records
+        let mut expected_records: Vec<(u64, Vec<u8>)> =
+            Vec::with_capacity(committed_n + inflight_n);
         let mut off = 0u64;
-        fs.pwrite(fd, off, &f1).unwrap();
-        off += f1.len() as u64;
-        fs.pwrite(fd, off, &f2).unwrap();
-        off += f2.len() as u64;
-        fs.sync_all(fd).unwrap(); // Seq 1 & 2 are durably acknowledged.
+        let mut seq = 1u64;
 
-        // Append uncommitted multi-sector frames 3 & 4 right before power loss.
-        let f3 = HardenedCrcWal::encode_frame(3, &[0x33; 1100]);
-        let f4 = HardenedCrcWal::encode_frame(4, &[0x44; 1100]);
-        fs.pwrite(fd, off, &f3).unwrap();
-        off += f3.len() as u64;
-        fs.pwrite(fd, off, &f4).unwrap();
+        for _ in 0..committed_n {
+            let plen = 128 + rng.next_usize(600);
+            let payload = vec![(seq as u8).wrapping_mul(17); plen];
+            let frame = HardenedCrcWal::encode_frame(seq, &payload);
+            fs.pwrite(fd, off, &frame).unwrap();
+            // Pad durable commit boundary to 512 B sector so future appends never tear committed sectors.
+            off = (off + frame.len() as u64).next_multiple_of(512);
+            fs.sync_all(fd).unwrap();
+            expected_records.push((seq, payload));
+            seq += 1;
+        }
+        for _ in 0..inflight_n {
+            let plen = 300 + rng.next_usize(900);
+            let payload = vec![(seq as u8).wrapping_mul(31); plen];
+            let frame = HardenedCrcWal::encode_frame(seq, &payload);
+            fs.pwrite(fd, off, &frame).unwrap();
+            off += frame.len() as u64;
+            expected_records.push((seq, payload));
+            seq += 1;
+        }
 
         let runner = SimRunner::new(cfg);
         let stats = runner
-            .sweep_power_cuts(&fs, cuts, |crashed, _seed| {
+            .sweep_power_cuts(&fs, 1_000, |crashed, _seed| {
                 let recs = HardenedCrcWal::recover(crashed)?;
-                if recs.len() < 2 || recs.len() > 4 {
-                    return Err(format!("unexpected recovered len {}", recs.len()));
+                if recs.len() < committed_n || recs.len() > expected_records.len() {
+                    return Err(format!(
+                        "recovered {} records, expected in {}..={}",
+                        recs.len(),
+                        committed_n,
+                        expected_records.len()
+                    ));
                 }
-                if recs[0].0 != 1
-                    || recs[0].1.as_slice() != [0x11; 600]
-                    || recs[1].0 != 2
-                    || recs[1].1.as_slice() != [0x22; 600]
-                {
-                    return Err("committed durable WAL record corrupted or lost!".into());
-                }
-                if recs.len() >= 3 && (recs[2].0 != 3 || recs[2].1.as_slice() != [0x33; 1100]) {
-                    return Err("inflight seq 3 recovered with corrupt bytes!".into());
-                }
-                if recs.len() == 4 && (recs[3].0 != 4 || recs[3].1.as_slice() != [0x44; 1100]) {
-                    return Err("inflight seq 4 recovered with corrupt bytes!".into());
+                for (got, want) in recs.iter().zip(expected_records.iter()) {
+                    if got != want {
+                        return Err(format!("record seq {} mismatch!", want.0));
+                    }
                 }
                 Ok(())
             })
-            .expect("HardenedCrcWal must have 0 violations across all 100k cuts");
+            .expect("HardenedCrcWal must have 0 violations across all 100k diverse cuts");
         total_cuts += stats.cuts;
     }
     let elapsed = t0.elapsed();
     println!(
-        "[trophy_c] HardenedCrcWal survived {} cuts with 0 violations in {:.3} s ({:.0} cuts/s)",
+        "[trophy_c] HardenedCrcWal survived {} cuts (100 workloads x 1000 seeds) with 0 violations in {:.3} s ({:.0} cuts/s)",
         total_cuts,
         elapsed.as_secs_f64(),
         total_cuts as f64 / elapsed.as_secs_f64()
     );
     assert_eq!(total_cuts, 100_000);
-    let budget_secs = if cfg!(debug_assertions) { 6.0 } else { 2.0 };
+    let budget_secs = if cfg!(debug_assertions) { 10.0 } else { 2.0 };
     assert!(
         elapsed.as_secs_f64() < budget_secs,
         "100k power cuts took {:.3} s (budget < {:.1} s)",

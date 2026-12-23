@@ -7,16 +7,18 @@ mod shrink;
 mod storage;
 mod trace;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use crate::fault::{normalize_rule_path, WriteFaultAction};
 pub use crate::fault::{FaultRule, FaultSchedule};
 use crate::geometry::{canonicalize_path, split_parent};
 pub use crate::geometry::{SectorSize, SplitMix64, TornPolicy, TornSectorMask};
 pub use crate::shrink::{
-    shrink_failing_trace, ExplorationFailure, MinimizedFailure, SimRunner, SweepStats,
+    shrink_failing_trace, try_shrink_failing_trace, ExplorationFailure, MinimizedFailure,
+    SimRunner, SweepStats,
 };
 use crate::storage::{DirInode, FileInode, InodeId, InodeKind, InodeTable, ROOT_INODE};
 pub use crate::trace::{
@@ -60,19 +62,31 @@ impl Default for SimConfig {
 #[derive(Debug)]
 pub struct SimClock {
     ns: AtomicU64,
+    external_deltas: Option<Mutex<Vec<u64>>>,
 }
 
 impl Clone for SimClock {
     fn clone(&self) -> Self {
-        Self::new(self.now_ns())
+        match &self.external_deltas {
+            Some(_) => Self::new_traced(self.now_ns()),
+            None => Self::new(self.now_ns()),
+        }
     }
 }
 
 impl SimClock {
-    /// Creates a monotonic clock starting at `epoch_ns`.
+    /// Creates a standalone monotonic clock starting at `epoch_ns`.
     pub const fn new(epoch_ns: u64) -> Self {
         Self {
             ns: AtomicU64::new(epoch_ns),
+            external_deltas: None,
+        }
+    }
+
+    pub(crate) fn new_traced(epoch_ns: u64) -> Self {
+        Self {
+            ns: AtomicU64::new(epoch_ns),
+            external_deltas: Some(Mutex::new(Vec::new())),
         }
     }
 
@@ -85,6 +99,17 @@ impl SimClock {
     /// Advances the clock by `delta_ns` (saturating at `u64::MAX`) and returns the new timestamp.
     #[inline]
     pub fn advance_ns(&self, delta_ns: u64) -> u64 {
+        let next = self.tick_internal_ns(delta_ns);
+        if let Some(log) = &self.external_deltas {
+            if let Ok(mut guard) = log.lock() {
+                guard.push(delta_ns);
+            }
+        }
+        next
+    }
+
+    #[inline]
+    pub(crate) fn tick_internal_ns(&self, delta_ns: u64) -> u64 {
         let mut cur = self.ns.load(Ordering::SeqCst);
         loop {
             let next = cur.saturating_add(delta_ns);
@@ -95,6 +120,26 @@ impl SimClock {
                 Ok(_) => return next,
                 Err(actual) => cur = actual,
             }
+        }
+    }
+
+    pub(crate) fn drain_external_deltas(&self) -> Vec<u64> {
+        let Some(log) = &self.external_deltas else {
+            return Vec::new();
+        };
+        match log.lock() {
+            Ok(mut guard) if !guard.is_empty() => std::mem::take(&mut *guard),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn peek_external_deltas(&self) -> Vec<u64> {
+        let Some(log) = &self.external_deltas else {
+            return Vec::new();
+        };
+        match log.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => Vec::new(),
         }
     }
 }
@@ -206,6 +251,7 @@ pub struct SimFs {
     table: InodeTable,
     schedule: FaultSchedule,
     records: Vec<OpRecord>,
+    current_op_idx: Option<usize>,
     next_fd: u32,
     files: BTreeMap<FileId, OpenFile>,
     dirs: BTreeMap<DirId, InodeId>,
@@ -218,7 +264,7 @@ impl SimFs {
     }
 
     pub(crate) fn new_untraced(cfg: SimConfig, seed: u64) -> Self {
-        let clock = SimClock::new(1_000_000_000);
+        let clock = SimClock::new_traced(1_000_000_000);
         let now = clock.now_ns();
         let table = InodeTable::new(cfg.sector_size, cfg.max_sectors, now);
         Self {
@@ -228,6 +274,7 @@ impl SimFs {
             table,
             schedule: FaultSchedule::new(),
             records: Vec::new(),
+            current_op_idx: None,
             next_fd: 1,
             files: BTreeMap::new(),
             dirs: BTreeMap::new(),
@@ -246,8 +293,27 @@ impl SimFs {
         &self.clock
     }
 
+    fn flush_external_clock_ops(&mut self) {
+        for delta_ns in self.clock.drain_external_deltas() {
+            self.records.push(OpRecord {
+                kind: OpKind::AdvanceClock { delta_ns },
+                expected_ok: true,
+            });
+        }
+    }
+
+    #[inline]
+    fn active_op_idx(&self) -> usize {
+        self.current_op_idx.unwrap_or(self.records.len())
+    }
+
+    pub(crate) fn set_current_op_idx(&mut self, idx: usize) {
+        self.current_op_idx = Some(idx);
+    }
+
     /// Replaces the active deterministic [`FaultSchedule`] and records it in the op trace.
     pub fn set_schedule(&mut self, schedule: FaultSchedule) {
+        self.flush_external_clock_ops();
         self.records.push(OpRecord {
             kind: OpKind::SetSchedule {
                 schedule: schedule.clone(),
@@ -257,9 +323,16 @@ impl SimFs {
         self.schedule = schedule;
     }
 
-    /// Returns a structured snapshot of the recorded operation trace.
+    /// Returns a structured snapshot of the recorded operation trace (including `SimClock::advance_ns` calls).
     pub fn trace(&self) -> OpTrace {
-        OpTrace::new(self.cfg.clone(), self.root_seed, self.records.clone())
+        let mut recs = self.records.clone();
+        for delta_ns in self.clock.peek_external_deltas() {
+            recs.push(OpRecord {
+                kind: OpKind::AdvanceClock { delta_ns },
+                expected_ok: true,
+            });
+        }
+        OpTrace::new(self.cfg.clone(), self.root_seed, recs)
     }
 
     /// Encodes the recorded operation trace into `FVFS\x01` little-endian wire bytes.
@@ -271,12 +344,17 @@ impl SimFs {
         self.records.push(rec);
     }
 
-    pub(crate) fn dirty_op_count_for_shrink(&self) -> usize {
-        self.table.surviving_dirty_op_count()
+    pub(crate) fn surviving_dirty_origins(&self) -> Vec<((usize, u32), bool)> {
+        self.table.surviving_dirty_origins()
+    }
+
+    pub(crate) fn all_dirty_origins(&self) -> BTreeSet<(usize, u32)> {
+        self.table.all_dirty_origins()
     }
 
     /// Creates a single directory at `path`.
     pub fn create_dir(&mut self, path: &str) -> io::Result<()> {
+        self.flush_external_clock_ops();
         let res = self.do_create_dir(path);
         self.records.push(OpRecord {
             kind: OpKind::CreateDir {
@@ -301,7 +379,7 @@ impl SimFs {
         if exists {
             return Err(io::Error::new(ErrorKind::AlreadyExists, "already exists"));
         }
-        let now = self.clock.advance_ns(1);
+        let now = self.clock.tick_internal_ns(1);
         let new_id = self.table.alloc_inode(InodeKind::Dir(DirInode::new(now)));
         let req_sync = self.cfg.require_parent_dir_sync;
         if let Some(parent) = self.table.inodes.get_mut(&parent_id) {
@@ -317,6 +395,7 @@ impl SimFs {
 
     /// Recursively creates `path` and all missing parent directories.
     pub fn create_dir_all(&mut self, path: &str) -> io::Result<()> {
+        self.flush_external_clock_ops();
         let res = self.do_create_dir_all(path);
         self.records.push(OpRecord {
             kind: OpKind::CreateDir {
@@ -352,6 +431,7 @@ impl SimFs {
 
     /// Opens or creates a regular file according to `opts`.
     pub fn open(&mut self, path: &str, opts: OpenOpts) -> io::Result<FileId> {
+        self.flush_external_clock_ops();
         let candidate_fd = FileId(self.next_fd);
         let res = self.do_open_with_fd(candidate_fd, path, opts);
         let rec_fd = if res.is_ok() {
@@ -397,7 +477,8 @@ impl SimFs {
             }
         };
 
-        let now = self.clock.advance_ns(1);
+        let origin = self.active_op_idx();
+        let now = self.clock.tick_internal_ns(1);
         let inode_id = match existing {
             Some(id) => {
                 if opts.create_new {
@@ -407,7 +488,7 @@ impl SimFs {
                     return Err(io::Error::new(ErrorKind::IsADirectory, "is a directory"));
                 }
                 if opts.truncate {
-                    self.table.set_file_len(id, 0, now)?;
+                    self.table.set_file_len(id, 0, now, origin, 0)?;
                 }
                 id
             }
@@ -447,6 +528,7 @@ impl SimFs {
 
     /// Opens a directory descriptor for `sync_dir`.
     pub fn open_dir(&mut self, path: &str) -> io::Result<DirId> {
+        self.flush_external_clock_ops();
         let candidate_dir = DirId(self.next_fd);
         let res = self.do_open_dir_with_id(candidate_dir, path);
         let rec_dir = if res.is_ok() {
@@ -475,7 +557,7 @@ impl SimFs {
         if !matches!(self.table.inodes[&id].kind, InodeKind::Dir(_)) {
             return Err(io::Error::new(ErrorKind::NotADirectory, "not a directory"));
         }
-        self.clock.advance_ns(1);
+        self.clock.tick_internal_ns(1);
         if let Some(prev_id) = self.dirs.remove(&dir) {
             if let Some(ino) = self.table.inodes.get_mut(&prev_id) {
                 ino.open_refs = ino.open_refs.saturating_sub(1);
@@ -488,6 +570,7 @@ impl SimFs {
 
     /// Closes an open file descriptor.
     pub fn close(&mut self, fd: FileId) -> io::Result<()> {
+        self.flush_external_clock_ops();
         let res = self.do_close(fd);
         self.records.push(OpRecord {
             kind: OpKind::Close { fd },
@@ -510,6 +593,7 @@ impl SimFs {
 
     /// Closes an open directory descriptor.
     pub fn close_dir(&mut self, dir: DirId) -> io::Result<()> {
+        self.flush_external_clock_ops();
         let res = self.do_close_dir(dir);
         self.records.push(OpRecord {
             kind: OpKind::CloseDir { dir },
@@ -546,6 +630,7 @@ impl SimFs {
 
     /// Positional write into the live page cache.
     pub fn pwrite(&mut self, fd: FileId, offset: u64, data: &[u8]) -> io::Result<usize> {
+        self.flush_external_clock_ops();
         let res = self.do_pwrite(fd, offset, data);
         self.records.push(OpRecord {
             kind: OpKind::Pwrite {
@@ -578,6 +663,7 @@ impl SimFs {
         } else {
             offset
         };
+        let origin = self.active_op_idx();
         let sec_bytes = self.cfg.sector_size.bytes();
         match self
             .schedule
@@ -591,11 +677,17 @@ impl SimFs {
                     let needed = self
                         .table
                         .newly_needed_sectors(of.inode, eff_offset, prefix)?;
+                    if self.table.allocated_sectors().saturating_add(needed) > self.cfg.max_sectors
+                    {
+                        return Err(io::Error::new(
+                            ErrorKind::StorageFull,
+                            "max_sectors capacity exceeded",
+                        ));
+                    }
                     self.schedule.check_sector_growth(needed)?;
-                    let now = self.clock.advance_ns(1);
-                    let _ = self
-                        .table
-                        .write_file_at(of.inode, eff_offset, &data[..prefix], now);
+                    let now = self.clock.tick_internal_ns(1);
+                    self.table
+                        .write_file_at(of.inode, eff_offset, &data[..prefix], now, origin)?;
                 }
                 return Err(io::Error::other("scheduled TornSector EIO on pwrite"));
             }
@@ -611,12 +703,14 @@ impl SimFs {
             ));
         }
         self.schedule.check_sector_growth(needed)?;
-        let now = self.clock.advance_ns(1);
-        self.table.write_file_at(of.inode, eff_offset, data, now)
+        let now = self.clock.tick_internal_ns(1);
+        self.table
+            .write_file_at(of.inode, eff_offset, data, now, origin)
     }
 
     /// Truncates or zero-extends `fd` to `size` bytes.
     pub fn set_len(&mut self, fd: FileId, size: u64) -> io::Result<()> {
+        self.flush_external_clock_ops();
         let res = self.do_set_len(fd, size);
         self.records.push(OpRecord {
             kind: OpKind::SetLen { fd, size },
@@ -637,12 +731,18 @@ impl SimFs {
                 "fd not open for writing",
             ));
         }
-        let now = self.clock.advance_ns(1);
-        self.table.set_file_len(of.inode, size, now)
+        let origin = self.active_op_idx();
+        let now = self.clock.tick_internal_ns(1);
+        self.table.set_file_len(of.inode, size, now, origin, 0)
     }
 
-    /// Flushes file data blocks; metadata/size durability remains gated until `sync_all`.
+    /// Flushes dirty file blocks while intentionally gating extended inode size metadata until `sync_all`.
+    ///
+    /// Note: in-place overwrites within `[0..committed_size]` become durable immediately, whereas
+    /// appends that grow `size` remain subject to crash rollback unless the file was preallocated or
+    /// `sync_all` is called (modeling lazy-metadata writeback filesystems).
     pub fn sync_data(&mut self, fd: FileId) -> io::Result<()> {
+        self.flush_external_clock_ops();
         let res = self.do_sync_data(fd);
         self.records.push(OpRecord {
             kind: OpKind::SyncData { fd },
@@ -659,12 +759,17 @@ impl SimFs {
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "bad FileId"))?;
         let span = self.table.dirty_byte_span(of.inode)?;
         self.schedule.check_sync(&of.canon_path, span)?;
-        self.clock.advance_ns(1);
-        self.table.sync_data_file(of.inode)
+        let origin = self.active_op_idx();
+        self.clock.tick_internal_ns(1);
+        self.table.sync_data_file(of.inode, origin)
     }
 
     /// Barrier: persists dirty sectors and inode size for `fd`.
+    ///
+    /// On a scheduled `EIO`, returns `Err` and retains dirty sectors in the volatile queue (uncommitted
+    /// across crashes, retryable while live).
     pub fn sync_all(&mut self, fd: FileId) -> io::Result<()> {
+        self.flush_external_clock_ops();
         let res = self.do_sync_all(fd);
         self.records.push(OpRecord {
             kind: OpKind::SyncAll { fd },
@@ -681,12 +786,13 @@ impl SimFs {
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "bad FileId"))?;
         let span = self.table.dirty_byte_span(of.inode)?;
         self.schedule.check_sync(&of.canon_path, span)?;
-        self.clock.advance_ns(1);
+        self.clock.tick_internal_ns(1);
         self.table.sync_all_file(of.inode)
     }
 
     /// Barrier: persists directory create/rename/unlink dentries for `dir`.
     pub fn sync_dir(&mut self, dir: DirId) -> io::Result<()> {
+        self.flush_external_clock_ops();
         let res = self.do_sync_dir(dir);
         self.records.push(OpRecord {
             kind: OpKind::SyncDir { dir },
@@ -700,12 +806,13 @@ impl SimFs {
             .dirs
             .get(&dir)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "bad DirId"))?;
-        self.clock.advance_ns(1);
+        self.clock.tick_internal_ns(1);
         self.table.sync_dir_inode(dir_ino)
     }
 
     /// Atomically renames `from` to `to`, replacing an existing destination file if present.
     pub fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+        self.flush_external_clock_ops();
         let res = self.do_rename(from, to);
         self.records.push(OpRecord {
             kind: OpKind::Rename {
@@ -759,7 +866,7 @@ impl SimFs {
             }
         }
 
-        let now = self.clock.advance_ns(1);
+        let now = self.clock.tick_internal_ns(1);
         let req_sync = self.cfg.require_parent_dir_sync;
         if src_parent == dst_parent {
             if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&src_parent).unwrap().kind {
@@ -780,16 +887,22 @@ impl SimFs {
                 d.mtime_ns = now;
             }
         }
+        let canon_from = normalize_rule_path(from);
+        let canon_to = normalize_rule_path(to);
         if let Some(dst_ino) = dst_existing {
             if dst_ino != src_ino {
                 if let Some(replaced) = self.table.inodes.get_mut(&dst_ino) {
                     replaced.nlink = replaced.nlink.saturating_sub(1);
                 }
+                // Clear path on open FDs bound to the replaced orphan inode so path rules target only `src_ino`.
+                for of in self.files.values_mut() {
+                    if of.inode == dst_ino && of.canon_path == canon_to {
+                        of.canon_path.clear();
+                    }
+                }
                 self.table.maybe_reap(dst_ino);
             }
         }
-        let canon_from = normalize_rule_path(from);
-        let canon_to = normalize_rule_path(to);
         for of in self.files.values_mut() {
             if of.inode == src_ino && of.canon_path == canon_from {
                 of.canon_path = canon_to.clone();
@@ -800,6 +913,7 @@ impl SimFs {
 
     /// Unlinks a regular file entry at `path`.
     pub fn unlink(&mut self, path: &str) -> io::Result<()> {
+        self.flush_external_clock_ops();
         let res = self.do_unlink(path);
         self.records.push(OpRecord {
             kind: OpKind::Unlink {
@@ -829,35 +943,77 @@ impl SimFs {
                 "cannot unlink directory",
             ));
         }
-        let now = self.clock.advance_ns(1);
+        let now = self.clock.tick_internal_ns(1);
         let req_sync = self.cfg.require_parent_dir_sync;
         if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&parent_id).unwrap().kind {
             d.live_entries.remove(leaf);
             d.record_dentry_mutation(req_sync);
             d.mtime_ns = now;
         }
+        let canon = normalize_rule_path(path);
         if let Some(ino) = self.table.inodes.get_mut(&target_id) {
             ino.nlink = ino.nlink.saturating_sub(1);
+            if ino.nlink == 0 {
+                for of in self.files.values_mut() {
+                    if of.inode == target_id && of.canon_path == canon {
+                        of.canon_path.clear();
+                    }
+                }
+            }
         }
         self.table.maybe_reap(target_id);
         Ok(())
     }
 
-    pub(crate) fn apply_replayed_op(&mut self, kind: &OpKind) -> bool {
+    fn unused_probe_file_id(&self) -> FileId {
+        let mut cand = self.next_fd.max(1);
+        while self.files.contains_key(&FileId(cand)) {
+            cand = cand.wrapping_add(1);
+        }
+        FileId(cand)
+    }
+
+    fn unused_probe_dir_id(&self) -> DirId {
+        let mut cand = self.next_fd.max(1);
+        while self.dirs.contains_key(&DirId(cand)) {
+            cand = cand.wrapping_add(1);
+        }
+        DirId(cand)
+    }
+
+    pub(crate) fn apply_replayed_op(&mut self, kind: &OpKind, expected_ok: bool) -> bool {
         match kind {
             OpKind::CreateDir { path, all: false } => self.do_create_dir(path).is_ok(),
             OpKind::CreateDir { path, all: true } => self.do_create_dir_all(path).is_ok(),
             OpKind::Open { fd, path, opts } => {
-                let ok = self.do_open_with_fd(*fd, path, *opts).is_ok();
+                let target_fd = if expected_ok {
+                    *fd
+                } else {
+                    self.unused_probe_file_id()
+                };
+                let ok = self.do_open_with_fd(target_fd, path, *opts).is_ok();
                 if ok {
-                    self.next_fd = self.next_fd.max(fd.0.saturating_add(1));
+                    if !expected_ok {
+                        let _ = self.do_close(target_fd);
+                    } else {
+                        self.next_fd = self.next_fd.max(fd.0.saturating_add(1));
+                    }
                 }
                 ok
             }
             OpKind::OpenDir { dir, path } => {
-                let ok = self.do_open_dir_with_id(*dir, path).is_ok();
+                let target_dir = if expected_ok {
+                    *dir
+                } else {
+                    self.unused_probe_dir_id()
+                };
+                let ok = self.do_open_dir_with_id(target_dir, path).is_ok();
                 if ok {
-                    self.next_fd = self.next_fd.max(dir.0.saturating_add(1));
+                    if !expected_ok {
+                        let _ = self.do_close_dir(target_dir);
+                    } else {
+                        self.next_fd = self.next_fd.max(dir.0.saturating_add(1));
+                    }
                 }
                 ok
             }
@@ -871,11 +1027,20 @@ impl SimFs {
             OpKind::Rename { from, to } => self.do_rename(from, to).is_ok(),
             OpKind::Unlink { path } => self.do_unlink(path).is_ok(),
             OpKind::AdvanceClock { delta_ns } => {
-                self.clock.advance_ns(*delta_ns);
+                self.clock.tick_internal_ns(*delta_ns);
                 true
             }
             OpKind::SetSchedule { schedule } => {
                 self.schedule = schedule.clone();
+                true
+            }
+            OpKind::Crash { mask, .. } => {
+                let (post_table, _, _) = self.table.materialize_crash(mask);
+                self.table = post_table;
+                self.schedule = FaultSchedule::new();
+                self.next_fd = 1;
+                self.files.clear();
+                self.dirs.clear();
                 true
             }
         }
@@ -883,9 +1048,13 @@ impl SimFs {
 
     /// Forks a post-power-cut filesystem image without mutating live pre-crash state.
     pub fn crash_fork(&self, crash_seed: u64) -> (SimFs, CrashReceipt) {
-        let total_ops = self.table.surviving_dirty_op_count();
-        let mask =
-            TornSectorMask::sample(self.cfg.torn_policy, self.root_seed, crash_seed, total_ops);
+        let kinds = self.table.surviving_dirty_op_kinds();
+        let mask = TornSectorMask::sample_with_kinds(
+            self.cfg.torn_policy,
+            self.root_seed,
+            crash_seed,
+            &kinds,
+        );
         self.crash_fork_with_mask(crash_seed, mask)
     }
 
@@ -898,13 +1067,29 @@ impl SimFs {
         let total_dirty_sector_ops = self.table.surviving_dirty_op_count();
         let (post_table, reverted_dentries, landed_sector_ops) =
             self.table.materialize_crash(&mask);
+        let mut post_records = Vec::with_capacity(self.records.len() + 1);
+        post_records.extend_from_slice(&self.records);
+        for delta_ns in self.clock.peek_external_deltas() {
+            post_records.push(OpRecord {
+                kind: OpKind::AdvanceClock { delta_ns },
+                expected_ok: true,
+            });
+        }
+        post_records.push(OpRecord {
+            kind: OpKind::Crash {
+                crash_seed,
+                mask: mask.clone(),
+            },
+            expected_ok: true,
+        });
         let post_fs = SimFs {
             cfg: self.cfg.clone(),
             root_seed: self.root_seed,
             clock: self.clock.clone(),
             table: post_table,
             schedule: FaultSchedule::new(),
-            records: Vec::new(),
+            records: post_records,
+            current_op_idx: None,
             next_fd: 1,
             files: BTreeMap::new(),
             dirs: BTreeMap::new(),

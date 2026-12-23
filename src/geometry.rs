@@ -60,12 +60,25 @@ pub struct TornSectorMask {
 impl TornSectorMask {
     /// Creates an explicit mask (used by replay and `ddmin` mask shrinking).
     pub fn new(bits: Vec<bool>, corrupt_tail: Option<(usize, u8)>) -> Self {
-        let corrupt_tail = corrupt_tail.filter(|&(idx, _)| bits.get(idx).copied().unwrap_or(false));
+        let corrupt_tail =
+            corrupt_tail.filter(|&(idx, xor)| xor != 0 && bits.get(idx).copied().unwrap_or(false));
         Self { bits, corrupt_tail }
     }
 
-    /// Deterministically samples a crash writeback mask for `count` pending dirty operations.
+    /// Deterministically samples a crash writeback mask for `count` pending dirty sector writes.
     pub fn sample(policy: TornPolicy, root_seed: u64, crash_seed: u64, count: usize) -> Self {
+        let all_writes = vec![true; count];
+        Self::sample_with_kinds(policy, root_seed, crash_seed, &all_writes)
+    }
+
+    /// Samples a crash writeback mask knowing which dirty ops are sector writes (`true`) vs size metadata (`false`).
+    pub(crate) fn sample_with_kinds(
+        policy: TornPolicy,
+        root_seed: u64,
+        crash_seed: u64,
+        is_sector_write: &[bool],
+    ) -> Self {
+        let count = is_sector_write.len();
         if count == 0 {
             return Self {
                 bits: Vec::new(),
@@ -120,9 +133,19 @@ impl TornSectorMask {
             }
             TornPolicy::CorruptFinalTornSector(mask) => {
                 let eff = if mask == 0 { 0xFF } else { mask };
-                let torn_idx = rng.next_usize(count);
-                bits[..=torn_idx].fill(true);
-                corrupt_tail = Some((torn_idx, eff));
+                let write_idxs: Vec<usize> = is_sector_write
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &w)| w.then_some(i))
+                    .collect();
+                if write_idxs.is_empty() {
+                    let k = rng.next_usize(count + 1);
+                    bits[..k].fill(true);
+                } else {
+                    let chosen = write_idxs[rng.next_usize(write_idxs.len())];
+                    bits[..=chosen].fill(true);
+                    corrupt_tail = Some((chosen, eff));
+                }
             }
         }
         Self { bits, corrupt_tail }

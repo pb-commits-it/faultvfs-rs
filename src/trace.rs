@@ -132,6 +132,10 @@ pub enum OpKind {
     SetSchedule {
         schedule: FaultSchedule,
     },
+    Crash {
+        crash_seed: u64,
+        mask: TornSectorMask,
+    },
 }
 
 /// Recorded operation paired with whether it succeeded in the original execution.
@@ -180,20 +184,63 @@ impl OpTrace {
 
     /// Encodes this trace into the deterministic little-endian `FVFS\x01` binary wire format.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(24 + self.records.len() * 32);
+        self.try_encode()
+            .expect("OpTrace exceeds FVFS\\x01 frame or payload u32 bounds")
+    }
+
+    /// Fallible `FVFS\x01` encoder enforcing `MAX_TRACE_RECORDS` and `u32` payload bounds.
+    pub fn try_encode(&self) -> Result<Vec<u8>, Error> {
+        let need_cfg_meta = self.config.max_sectors != DEFAULT_DECODE_MAX_SECTORS
+            || matches!(
+                self.config.torn_policy,
+                TornPolicy::CorruptFinalTornSector(_)
+            );
+        let need_crash_meta = self.crash_seed != 0 || self.crash_mask.is_some();
+        let total_frames = self
+            .records
+            .len()
+            .saturating_add(usize::from(need_cfg_meta))
+            .saturating_add(usize::from(need_crash_meta));
+        if total_frames > MAX_TRACE_RECORDS as usize {
+            return Err(Error::RecordLimitExceeded(
+                total_frames.min(u32::MAX as usize) as u32,
+            ));
+        }
+
+        let mut out = Vec::with_capacity(24 + total_frames * 32);
         out.extend_from_slice(FVFS_MAGIC);
         out.push(FVFS_VERSION);
         out.push(self.config.sector_size.shift());
         out.extend_from_slice(&encode_flags(&self.config).to_le_bytes());
         out.extend_from_slice(&self.root_seed.to_le_bytes());
-        out.extend_from_slice(&(self.records.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(total_frames as u32).to_le_bytes());
 
+        if need_cfg_meta {
+            let xor = match self.config.torn_policy {
+                TornPolicy::CorruptFinalTornSector(m) => m as u64,
+                _ => 0,
+            };
+            write_raw_frame(&mut out, 0x70, self.config.max_sectors, xor, &[])?;
+        }
         for rec in &self.records {
-            encode_frame(&mut out, rec);
+            encode_frame(&mut out, rec)?;
+        }
+        if need_crash_meta {
+            let pay = match &self.crash_mask {
+                Some(m) => encode_mask(m),
+                None => Vec::new(),
+            };
+            write_raw_frame(
+                &mut out,
+                0x71,
+                u32::from(self.crash_mask.is_some()),
+                self.crash_seed,
+                &pay,
+            )?;
         }
         let file_crc = crc32c(&out);
         out.extend_from_slice(&file_crc.to_le_bytes());
-        out
+        Ok(out)
     }
 
     /// Decodes and CRC-32C-verifies an untrusted `FVFS\x01` byte slice.
@@ -219,7 +266,7 @@ impl OpTrace {
         }
         let sector_size = SectorSize::from_shift(body[5]).ok_or(Error::TraceCorrupt)?;
         let flags = u16::from_le_bytes([body[6], body[7]]);
-        let (require_parent_dir_sync, torn_policy) = decode_flags(flags)?;
+        let (require_parent_dir_sync, mut torn_policy) = decode_flags(flags)?;
         let root_seed = u64::from_le_bytes(body[8..16].try_into().unwrap());
         let record_count = u32::from_le_bytes(body[16..20].try_into().unwrap());
         if record_count > MAX_TRACE_RECORDS {
@@ -228,6 +275,11 @@ impl OpTrace {
 
         let rem = body.len() - 20;
         let mut records = Vec::with_capacity((record_count as usize).min(rem / 21));
+        let mut max_sectors = DEFAULT_DECODE_MAX_SECTORS;
+        let mut crash_seed = 0u64;
+        let mut crash_mask = None;
+        let mut saw_cfg_meta = false;
+        let mut saw_crash_meta = false;
         let mut cur = 20usize;
         for _ in 0..record_count {
             if body.len().saturating_sub(cur) < 21 {
@@ -247,7 +299,33 @@ impl OpTrace {
             if crc32c(payload) != pay_crc {
                 return Err(Error::TraceCorrupt);
             }
-            records.push(decode_frame(op_tag, raw_fd, off, payload)?);
+            match op_tag {
+                0x70 => {
+                    if saw_cfg_meta || !payload.is_empty() || off > u8::MAX as u64 {
+                        return Err(Error::TraceCorrupt);
+                    }
+                    saw_cfg_meta = true;
+                    max_sectors = raw_fd;
+                    if let TornPolicy::CorruptFinalTornSector(_) = &mut torn_policy {
+                        torn_policy = TornPolicy::CorruptFinalTornSector(off as u8);
+                    } else if off != 0 {
+                        return Err(Error::TraceCorrupt);
+                    }
+                }
+                0x71 => {
+                    if saw_crash_meta {
+                        return Err(Error::TraceCorrupt);
+                    }
+                    saw_crash_meta = true;
+                    crash_seed = off;
+                    match raw_fd {
+                        0 if payload.is_empty() => crash_mask = None,
+                        1 => crash_mask = Some(decode_mask(payload)?),
+                        _ => return Err(Error::TraceCorrupt),
+                    }
+                }
+                _ => records.push(decode_frame(op_tag, raw_fd, off, payload)?),
+            }
         }
         if cur != body.len() {
             return Err(Error::TraceCorrupt);
@@ -256,26 +334,27 @@ impl OpTrace {
         Ok(Self {
             config: SimConfig {
                 sector_size,
-                max_sectors: DEFAULT_DECODE_MAX_SECTORS,
+                max_sectors,
                 torn_policy,
                 require_parent_dir_sync,
             },
             root_seed,
             records,
-            crash_seed: 0,
-            crash_mask: None,
+            crash_seed,
+            crash_mask,
         })
     }
 
-    /// Deterministically replays all `records` into a fresh [`SimFs`], enforcing `expected_ok`.
+    /// Deterministically replays all `records` into a fresh [`SimFs`], enforcing bidirectional `expected_ok`.
     pub fn replay(&self) -> Result<SimFs, Error> {
         let mut fs = SimFs::new_untraced(self.config.clone(), self.root_seed);
         for (idx, rec) in self.records.iter().enumerate() {
-            let ok = fs.apply_replayed_op(&rec.kind);
-            if rec.expected_ok && !ok {
+            fs.set_current_op_idx(idx);
+            let ok = fs.apply_replayed_op(&rec.kind, rec.expected_ok);
+            if ok != rec.expected_ok {
                 return Err(Error::ReplayFailed(format!(
-                    "op #{idx} ({:?}) unexpectedly failed during replay",
-                    rec.kind
+                    "op #{idx} ({:?}) outcome {ok} diverged from expected_ok={}",
+                    rec.kind, rec.expected_ok
                 )));
             }
             fs.push_trace_record(rec.clone());
@@ -286,87 +365,98 @@ impl OpTrace {
 
 fn encode_flags(cfg: &SimConfig) -> u16 {
     let dir_bit = u16::from(cfg.require_parent_dir_sync);
-    let (policy_bits, hi_mask): (u16, u16) = match cfg.torn_policy {
-        TornPolicy::AtomicSectorSubset => (0, 0),
-        TornPolicy::PrefixSectorsOnly => (1, 0),
-        TornPolicy::CorruptFinalTornSector(m) => (2, m as u16),
+    let policy_bits: u16 = match cfg.torn_policy {
+        TornPolicy::AtomicSectorSubset => 0,
+        TornPolicy::PrefixSectorsOnly => 1,
+        TornPolicy::CorruptFinalTornSector(_) => 2,
     };
-    dir_bit | (policy_bits << 1) | (hi_mask << 8)
+    dir_bit | (policy_bits << 1)
 }
 
 fn decode_flags(flags: u16) -> Result<(bool, TornPolicy), Error> {
-    if (flags & 0b1111_1000) != 0 {
+    if (flags & !0b0111) != 0 {
         return Err(Error::TraceCorrupt);
     }
     let req_dir = (flags & 1) != 0;
-    let hi = (flags >> 8) as u8;
     let policy = match (flags >> 1) & 0b11 {
-        0 if hi == 0 => TornPolicy::AtomicSectorSubset,
-        1 if hi == 0 => TornPolicy::PrefixSectorsOnly,
-        2 => TornPolicy::CorruptFinalTornSector(hi),
+        0 => TornPolicy::AtomicSectorSubset,
+        1 => TornPolicy::PrefixSectorsOnly,
+        2 => TornPolicy::CorruptFinalTornSector(0xFF),
         _ => return Err(Error::TraceCorrupt),
     };
     Ok((req_dir, policy))
 }
 
-fn pack_fd(raw_id: u32, expected_ok: bool) -> u32 {
-    (raw_id & 0x7FFF_FFFF) | (u32::from(expected_ok) << 31)
+fn pack_tag(base_tag: u8, expected_ok: bool) -> u8 {
+    (base_tag & 0x7F) | (u8::from(expected_ok) << 7)
 }
 
-fn unpack_fd(word: u32) -> (u32, bool) {
-    (word & 0x7FFF_FFFF, (word >> 31) != 0)
+fn unpack_tag(wire_tag: u8) -> (u8, bool) {
+    (wire_tag & 0x7F, (wire_tag & 0x80) != 0)
 }
 
-fn write_raw_frame(out: &mut Vec<u8>, tag: u8, fd_word: u32, off: u64, payload: &[u8]) {
+fn write_raw_frame(
+    out: &mut Vec<u8>,
+    tag: u8,
+    fd_word: u32,
+    off: u64,
+    payload: &[u8],
+) -> Result<(), Error> {
+    let len_u32 = u32::try_from(payload.len()).map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
     out.push(tag);
     out.extend_from_slice(&fd_word.to_le_bytes());
     out.extend_from_slice(&off.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&len_u32.to_le_bytes());
     out.extend_from_slice(&crc32c(payload).to_le_bytes());
     out.extend_from_slice(payload);
+    Ok(())
 }
 
-fn encode_frame(out: &mut Vec<u8>, rec: &OpRecord) {
+fn encode_frame(out: &mut Vec<u8>, rec: &OpRecord) -> Result<(), Error> {
     let ok = rec.expected_ok;
     match &rec.kind {
         OpKind::CreateDir { path, all } => {
-            write_raw_frame(out, 0x01, pack_fd(u32::from(*all), ok), 0, path.as_bytes());
+            write_raw_frame(out, pack_tag(0x01, ok), u32::from(*all), 0, path.as_bytes())
         }
-        OpKind::Open { fd, path, opts } => {
-            write_raw_frame(
-                out,
-                0x02,
-                pack_fd(fd.0, ok),
-                opts.to_bits(),
-                path.as_bytes(),
-            );
-        }
+        OpKind::Open { fd, path, opts } => write_raw_frame(
+            out,
+            pack_tag(0x02, ok),
+            fd.0,
+            opts.to_bits(),
+            path.as_bytes(),
+        ),
         OpKind::OpenDir { dir, path } => {
-            write_raw_frame(out, 0x03, pack_fd(dir.0, ok), 0, path.as_bytes());
+            write_raw_frame(out, pack_tag(0x03, ok), dir.0, 0, path.as_bytes())
         }
-        OpKind::Close { fd } => write_raw_frame(out, 0x04, pack_fd(fd.0, ok), 0, &[]),
-        OpKind::CloseDir { dir } => write_raw_frame(out, 0x05, pack_fd(dir.0, ok), 0, &[]),
+        OpKind::Close { fd } => write_raw_frame(out, pack_tag(0x04, ok), fd.0, 0, &[]),
+        OpKind::CloseDir { dir } => write_raw_frame(out, pack_tag(0x05, ok), dir.0, 0, &[]),
         OpKind::Pwrite { fd, offset, data } => {
-            write_raw_frame(out, 0x06, pack_fd(fd.0, ok), *offset, data);
+            write_raw_frame(out, pack_tag(0x06, ok), fd.0, *offset, data)
         }
-        OpKind::SetLen { fd, size } => write_raw_frame(out, 0x07, pack_fd(fd.0, ok), *size, &[]),
-        OpKind::SyncData { fd } => write_raw_frame(out, 0x08, pack_fd(fd.0, ok), 0, &[]),
-        OpKind::SyncAll { fd } => write_raw_frame(out, 0x09, pack_fd(fd.0, ok), 0, &[]),
-        OpKind::SyncDir { dir } => write_raw_frame(out, 0x0A, pack_fd(dir.0, ok), 0, &[]),
+        OpKind::SetLen { fd, size } => write_raw_frame(out, pack_tag(0x07, ok), fd.0, *size, &[]),
+        OpKind::SyncData { fd } => write_raw_frame(out, pack_tag(0x08, ok), fd.0, 0, &[]),
+        OpKind::SyncAll { fd } => write_raw_frame(out, pack_tag(0x09, ok), fd.0, 0, &[]),
+        OpKind::SyncDir { dir } => write_raw_frame(out, pack_tag(0x0A, ok), dir.0, 0, &[]),
         OpKind::Rename { from, to } => {
+            let flen =
+                u32::try_from(from.len()).map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
             let mut pay = Vec::with_capacity(4 + from.len() + to.len());
-            pay.extend_from_slice(&(from.len() as u32).to_le_bytes());
+            pay.extend_from_slice(&flen.to_le_bytes());
             pay.extend_from_slice(from.as_bytes());
             pay.extend_from_slice(to.as_bytes());
-            write_raw_frame(out, 0x0B, pack_fd(0, ok), 0, &pay);
+            write_raw_frame(out, pack_tag(0x0B, ok), 0, 0, &pay)
         }
-        OpKind::Unlink { path } => write_raw_frame(out, 0x0C, pack_fd(0, ok), 0, path.as_bytes()),
+        OpKind::Unlink { path } => write_raw_frame(out, pack_tag(0x0C, ok), 0, 0, path.as_bytes()),
         OpKind::AdvanceClock { delta_ns } => {
-            write_raw_frame(out, 0x0D, pack_fd(0, ok), *delta_ns, &[]);
+            write_raw_frame(out, pack_tag(0x0D, ok), 0, *delta_ns, &[])
         }
         OpKind::SetSchedule { schedule } => {
             let pay = encode_schedule(schedule);
-            write_raw_frame(out, 0x0E, pack_fd(0, ok), 0, &pay);
+            write_raw_frame(out, pack_tag(0x0E, ok), 0, 0, &pay)
+        }
+        OpKind::Crash { crash_seed, mask } => {
+            let pay = encode_mask(mask);
+            write_raw_frame(out, pack_tag(0x0F, ok), 0, *crash_seed, &pay)
         }
     }
 }
@@ -377,8 +467,8 @@ fn decode_str(bytes: &[u8]) -> Result<String, Error> {
         .map_err(|_| Error::TraceCorrupt)
 }
 
-fn decode_frame(tag: u8, raw_fd: u32, off: u64, payload: &[u8]) -> Result<OpRecord, Error> {
-    let (id, expected_ok) = unpack_fd(raw_fd);
+fn decode_frame(wire_tag: u8, id: u32, off: u64, payload: &[u8]) -> Result<OpRecord, Error> {
+    let (tag, expected_ok) = unpack_tag(wire_tag);
     let kind = match tag {
         0x01 => OpKind::CreateDir {
             path: decode_str(payload)?,
@@ -431,9 +521,67 @@ fn decode_frame(tag: u8, raw_fd: u32, off: u64, payload: &[u8]) -> Result<OpReco
         0x0E => OpKind::SetSchedule {
             schedule: decode_schedule(payload)?,
         },
+        0x0F if id == 0 => OpKind::Crash {
+            crash_seed: off,
+            mask: decode_mask(payload)?,
+        },
         _ => return Err(Error::TraceCorrupt),
     };
     Ok(OpRecord { kind, expected_ok })
+}
+
+fn encode_mask(mask: &TornSectorMask) -> Vec<u8> {
+    let bits = mask.bits();
+    let byte_len = bits.len().div_ceil(8);
+    let mut out = Vec::with_capacity(10 + byte_len);
+    out.extend_from_slice(&(bits.len() as u32).to_le_bytes());
+    match mask.corrupt_tail() {
+        Some((idx, xor)) => {
+            out.push(1);
+            out.extend_from_slice(&(idx as u32).to_le_bytes());
+            out.push(xor);
+        }
+        None => {
+            out.push(0);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.push(0);
+        }
+    }
+    let mut packed = vec![0u8; byte_len];
+    for (i, &b) in bits.iter().enumerate() {
+        if b {
+            packed[i / 8] |= 1 << (i % 8);
+        }
+    }
+    out.extend_from_slice(&packed);
+    out
+}
+
+fn decode_mask(bytes: &[u8]) -> Result<TornSectorMask, Error> {
+    if bytes.len() < 10 {
+        return Err(Error::TraceCorrupt);
+    }
+    let bit_len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    if bit_len > MAX_TRACE_RECORDS as usize {
+        return Err(Error::TraceCorrupt);
+    }
+    let tail_flag = bytes[4];
+    let tail_idx = u32::from_le_bytes(bytes[5..9].try_into().unwrap()) as usize;
+    let tail_xor = bytes[9];
+    let want_bytes = bit_len.div_ceil(8);
+    if bytes.len() != 10 + want_bytes {
+        return Err(Error::TraceCorrupt);
+    }
+    let mut bits = vec![false; bit_len];
+    for (i, slot) in bits.iter_mut().enumerate() {
+        *slot = ((bytes[10 + i / 8] >> (i % 8)) & 1) != 0;
+    }
+    let corrupt_tail = match tail_flag {
+        0 if tail_idx == 0 && tail_xor == 0 => None,
+        1 if tail_idx < bit_len && bits[tail_idx] && tail_xor != 0 => Some((tail_idx, tail_xor)),
+        _ => return Err(Error::TraceCorrupt),
+    };
+    Ok(TornSectorMask::new(bits, corrupt_tail))
 }
 
 fn encode_schedule(sched: &FaultSchedule) -> Vec<u8> {
