@@ -468,86 +468,114 @@ impl InodeTable {
 
     /// Materializes a post-power-cut `InodeTable` from `mask`, returning `(table, reverted_dentries, landed_ops)`.
     pub fn materialize_crash(&self, mask: &TornSectorMask) -> (Self, usize, usize) {
-        let mut post = self.clone();
         let mut reverted_dentries = 0usize;
-        for ino in post.inodes.values_mut() {
-            ino.open_refs = 0;
-            if let InodeKind::Dir(d) = &mut ino.kind {
+        for ino in self.inodes.values() {
+            if let InodeKind::Dir(d) = &ino.kind {
                 reverted_dentries += d.unflushed.count;
-                d.live_entries = d.committed_entries.clone();
-                d.unflushed.count = 0;
             }
         }
 
-        let reachable = post.committed_reachable_inodes();
-        post.inodes.retain(|id, _| reachable.contains(id));
-
+        let reachable = self.committed_reachable_inodes();
         let mut nlinks: BTreeMap<InodeId, u32> = BTreeMap::new();
         nlinks.insert(ROOT_INODE, 2);
-        for ino in post.inodes.values() {
-            if let InodeKind::Dir(d) = &ino.kind {
-                for &child in d.committed_entries.values() {
-                    *nlinks.entry(child).or_insert(0) += 1;
+        for &id in &reachable {
+            if let Some(ino) = self.inodes.get(&id) {
+                if let InodeKind::Dir(d) = &ino.kind {
+                    for &child in d.committed_entries.values() {
+                        *nlinks.entry(child).or_insert(0) += 1;
+                    }
                 }
             }
         }
-        for (id, ino) in post.inodes.iter_mut() {
-            ino.nlink = nlinks.get(id).copied().unwrap_or(1);
-        }
 
-        let sec_bytes = post.sector_size.bytes();
+        let sec_bytes = self.sector_size.bytes();
         let mut global_idx = 0usize;
         let mut landed_ops = 0usize;
+        let mut post_inodes = BTreeMap::new();
 
-        for ino in post.inodes.values_mut() {
-            let InodeKind::File(f) = &mut ino.kind else {
+        for &id in &reachable {
+            let Some(src_ino) = self.inodes.get(&id) else {
                 continue;
             };
-            let mut sectors = f.disk.sectors.clone();
-            let mut size = f.disk.size;
-            for op in &f.dirty_queue.ops {
-                let idx = global_idx;
-                global_idx += 1;
-                if !mask.is_landed(idx) {
-                    continue;
-                }
-                landed_ops += 1;
-                match op {
-                    DirtyOp::SectorWrite {
-                        sector_idx,
-                        sec_off,
-                        bytes,
-                        write_end,
-                    } => {
-                        let off = *sec_off as usize;
-                        let entry = sectors
-                            .entry(*sector_idx)
-                            .or_insert_with(|| Arc::from(vec![0u8; sec_bytes]));
-                        let mut owned = entry.to_vec();
-                        owned[off..off + bytes.len()].copy_from_slice(bytes);
-                        if let Some((corrupt_idx, xor_mask)) = mask.corrupt_tail() {
-                            if corrupt_idx == idx {
-                                for b in &mut owned[off..off + bytes.len()] {
-                                    *b ^= xor_mask;
+            let nlink = nlinks.get(&id).copied().unwrap_or(1);
+            let kind = match &src_ino.kind {
+                InodeKind::Dir(d) => InodeKind::Dir(DirInode {
+                    committed_entries: d.committed_entries.clone(),
+                    live_entries: d.committed_entries.clone(),
+                    unflushed: UnflushedDentries { count: 0 },
+                    mtime_ns: d.mtime_ns,
+                }),
+                InodeKind::File(f) => {
+                    let mut sectors = f.disk.sectors.clone();
+                    let mut size = f.disk.size;
+                    for op in &f.dirty_queue.ops {
+                        let idx = global_idx;
+                        global_idx += 1;
+                        if !mask.is_landed(idx) {
+                            continue;
+                        }
+                        landed_ops += 1;
+                        match op {
+                            DirtyOp::SectorWrite {
+                                sector_idx,
+                                sec_off,
+                                bytes,
+                                write_end,
+                            } => {
+                                let off = *sec_off as usize;
+                                let entry = sectors
+                                    .entry(*sector_idx)
+                                    .or_insert_with(|| Arc::from(vec![0u8; sec_bytes]));
+                                let mut owned = entry.to_vec();
+                                owned[off..off + bytes.len()].copy_from_slice(bytes);
+                                if let Some((corrupt_idx, xor_mask)) = mask.corrupt_tail() {
+                                    if corrupt_idx == idx {
+                                        for b in &mut owned[off..off + bytes.len()] {
+                                            *b ^= xor_mask;
+                                        }
+                                    }
                                 }
+                                *entry = Arc::from(owned);
+                                size = size.max(*write_end);
+                            }
+                            DirtyOp::MetadataSize { new_size } => {
+                                size = *new_size;
                             }
                         }
-                        *entry = Arc::from(owned);
-                        size = size.max(*write_end);
                     }
-                    DirtyOp::MetadataSize { new_size } => {
-                        size = *new_size;
-                    }
+                    trim_sectors_to_size(&mut sectors, size, sec_bytes as u64);
+                    InodeKind::File(FileInode {
+                        disk: BlockDisk {
+                            sectors: sectors.clone(),
+                            size,
+                        },
+                        live_sectors: sectors,
+                        live_size: size,
+                        dirty_queue: DirtyWriteQueue::default(),
+                        mtime_ns: f.mtime_ns,
+                    })
                 }
-            }
-            trim_sectors_to_size(&mut sectors, size, sec_bytes as u64);
-            f.disk.sectors = sectors.clone();
-            f.disk.size = size;
-            f.live_sectors = sectors;
-            f.live_size = size;
-            f.dirty_queue.ops.clear();
+            };
+            post_inodes.insert(
+                id,
+                Inode {
+                    nlink,
+                    open_refs: 0,
+                    kind,
+                },
+            );
         }
-        (post, reverted_dentries, landed_ops)
+
+        (
+            Self {
+                sector_size: self.sector_size,
+                max_sectors: self.max_sectors,
+                next_id: self.next_id,
+                inodes: post_inodes,
+            },
+            reverted_dentries,
+            landed_ops,
+        )
     }
 }
 

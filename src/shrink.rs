@@ -19,6 +19,15 @@ pub struct MinimizedFailure {
     pub evaluations: usize,
 }
 
+/// Aggregate metrics from [`SimRunner::sweep_power_cuts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SweepStats {
+    pub cuts: u64,
+    pub total_landed_sector_ops: u64,
+    pub total_reverted_dentries: u64,
+}
+
 /// Failure report returned by [`SimRunner::explore`] or [`SimRunner::explore_stateful`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -133,6 +142,35 @@ impl SimRunner {
             }
         }
         Ok(())
+    }
+
+    /// Forks `cuts` seeded power cuts from a prepared pre-crash [`SimFs`], shrinking on failure.
+    pub fn sweep_power_cuts<C>(
+        &self,
+        pre_crash_fs: &SimFs,
+        cuts: u64,
+        mut check: C,
+    ) -> Result<SweepStats, ExplorationFailure>
+    where
+        C: FnMut(&SimFs, u64) -> Result<(), String>,
+    {
+        let mut stats = SweepStats::default();
+        for seed in 0..cuts {
+            let (crashed, receipt) = pre_crash_fs.crash_fork(seed);
+            stats.cuts += 1;
+            stats.total_landed_sector_ops += receipt.landed_sector_ops as u64;
+            stats.total_reverted_dentries += receipt.reverted_dentries as u64;
+            if check(&crashed, seed).is_err() {
+                let full_trace = pre_crash_fs.trace().with_crash_mask(seed, receipt.mask);
+                let minimized = shrink_failing_trace(&full_trace, |cand| check(cand, seed));
+                return Err(ExplorationFailure {
+                    failing_seed: seed,
+                    seeds_tested: seed + 1,
+                    minimized: Box::new(minimized),
+                });
+            }
+        }
+        Ok(stats)
     }
 }
 

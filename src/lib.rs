@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Deterministic power-cut virtual filesystem and monotonic clock.
+#![doc = include_str!("../README.md")]
 
 mod fault;
 mod geometry;
@@ -15,9 +15,13 @@ use crate::fault::{normalize_rule_path, WriteFaultAction};
 pub use crate::fault::{FaultRule, FaultSchedule};
 use crate::geometry::{canonicalize_path, split_parent};
 pub use crate::geometry::{SectorSize, SplitMix64, TornPolicy, TornSectorMask};
-pub use crate::shrink::{shrink_failing_trace, ExplorationFailure, MinimizedFailure, SimRunner};
+pub use crate::shrink::{
+    shrink_failing_trace, ExplorationFailure, MinimizedFailure, SimRunner, SweepStats,
+};
 use crate::storage::{DirInode, FileInode, InodeId, InodeKind, InodeTable, ROOT_INODE};
-pub use crate::trace::{crc32c, Error, OpKind, OpRecord, OpTrace, MAX_TRACE_RECORDS};
+pub use crate::trace::{
+    crc32c, crc32c_append, Error, OpKind, OpRecord, OpTrace, MAX_TRACE_RECORDS,
+};
 
 /// Summary receipt returned by [`SimFs::crash_fork`].
 #[derive(Clone, Debug, PartialEq, Eq)]

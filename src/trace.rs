@@ -34,13 +34,20 @@ const fn build_crc32c_table() -> [u32; 256] {
 }
 
 /// Computes Castagnoli CRC-32C (`0x1EDC6F41` / reflected `0x82F63B78`) with zero external deps.
+#[inline]
 pub fn crc32c(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+    crc32c_append(0, data)
+}
+
+/// Incrementally updates a finalized Castagnoli CRC-32C digest with `data` (zero allocations).
+#[inline]
+pub fn crc32c_append(prev_crc: u32, data: &[u8]) -> u32 {
+    let mut crc = !prev_crc;
     for &b in data {
         let idx = ((crc as u8) ^ b) as usize;
         crc = (crc >> 8) ^ CRC32C_TABLE[idx];
     }
-    crc ^ 0xFFFF_FFFF
+    !crc
 }
 
 /// Crate-level trace decode and replay error type.
