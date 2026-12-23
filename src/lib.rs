@@ -293,9 +293,13 @@ impl SimFs {
             }
         };
 
+        let next_fd = self
+            .next_fd
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("FileId u32 space exhausted"))?;
         self.table.inodes.get_mut(&inode_id).unwrap().open_refs += 1;
         let fd = FileId(self.next_fd);
-        self.next_fd += 1;
+        self.next_fd = next_fd;
         self.files.insert(
             fd,
             OpenFile {
@@ -317,10 +321,14 @@ impl SimFs {
         if !matches!(self.table.inodes[&id].kind, InodeKind::Dir(_)) {
             return Err(io::Error::new(ErrorKind::NotADirectory, "not a directory"));
         }
+        let next_fd = self
+            .next_fd
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("DirId u32 space exhausted"))?;
         self.clock.advance_ns(1);
         self.table.inodes.get_mut(&id).unwrap().open_refs += 1;
         let dir = DirId(self.next_fd);
-        self.next_fd += 1;
+        self.next_fd = next_fd;
         self.dirs.insert(dir, id);
         Ok(dir)
     }
@@ -552,12 +560,26 @@ impl SimFs {
         }
     }
 
+    /// Maximum whole-file buffer (`256 MiB`) allocated by [`SimFs::read_file`] (`pread` reads any sparse offset).
+    pub const MAX_READ_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
     /// Reads the entire contents of regular file `path` without mutating open-FD state.
     pub fn read_file(&self, path: &str) -> io::Result<Vec<u8>> {
         let len = self.file_len(path)?;
+        if len > Self::MAX_READ_FILE_BYTES {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "file exceeds 256 MiB read_file cap; use pread for huge sparse files",
+            ));
+        }
+        let cap = usize::try_from(len)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "file length overflows usize"))?;
         let segs = canonicalize_path(path)?;
         let id = self.table.resolve(&segs)?;
-        let mut out = vec![0u8; len as usize];
+        let mut out = Vec::new();
+        out.try_reserve_exact(cap)
+            .map_err(|_| io::Error::new(ErrorKind::OutOfMemory, "read_file allocation failed"))?;
+        out.resize(cap, 0);
         self.table.read_file_at(id, 0, &mut out)?;
         Ok(out)
     }
