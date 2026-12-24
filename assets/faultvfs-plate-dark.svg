@@ -40,7 +40,7 @@
 
   <!-- Header -->
   <text x="44" y="64" class="serif ink" font-size="34">faultvfs-rs — Power-Cut Durability &amp; Crash-Trace Minimizer</text>
-  <text x="44" y="88" class="mono muted" font-size="12">CRATE: faultvfs v0.1.0  |  WIRE: FVFS\x01 (CRC-32C)  |  DEPS: 0 MANDATORY  |  DRAWN: P.E.B. (2026-12)</text>
+  <text x="44" y="88" class="mono muted" font-size="12">CRATE: faultvfs v0.1.0  |  WIRE: FVFS\x01 (CRC-32C)  |  DEPS: 0 MANDATORY  |  DRAWN: P.E.B. · MIT (2026)</text>
   <line x1="20" y1="104" x2="1180" y2="104" class="rule"/>
 
   <!-- Left Column: Crash & Torn-Sector Architecture -->
@@ -88,18 +88,18 @@
   <!-- Wire Strip -->
   <rect x="44" y="524" width="528" height="76" class="subcard"/>
   <text x="60" y="544" class="mono ink" font-size="11" font-weight="600">FVFS\x01 TRACE WIRE FORMAT (LITTLE-ENDIAN, CRC-32C)</text>
-  <text x="60" y="564" class="mono muted" font-size="10">Hdr [0..20]: "FVFS" | ver=1 | shift | flags | seed | count</text>
-  <text x="60" y="582" class="mono muted" font-size="10">Ops [20..N]: tag_ok | fd:u32 | off:u64 | len:u32 | crc32c</text>
+  <text x="60" y="564" class="mono muted" font-size="10">Hdr [0..4]: "FVFS" | 0x01 | shift | flags | [16..20] record_count</text>
+  <text x="60" y="582" class="mono muted" font-size="10">Records [20..N]: op_tag | fd:u32 | off:u64 | len:u32 | crc32c</text>
 
   <!-- Vertical Divider -->
   <line x1="594" y1="104" x2="594" y2="616" class="hairline"/>
 
   <!-- Right Column: Measured Throughput & Trophy Case -->
-  <text x="616" y="132" class="mono ink" font-size="12" font-weight="600">2 / MEASURED THROUGHPUT (1 THREAD CPU, RYZEN 7 9700X; GPU: NOT MEASURED)</text>
+  <text x="616" y="132" class="mono ink" font-size="12" font-weight="600">2 / MEASURED THROUGHPUT (SINGLE-THREAD CPU, RYZEN 7 9700X; GPU: NOT MEASURED)</text>
 
   <rect x="616" y="146" width="540" height="206" class="card"/>
   <text x="634" y="170" class="sans ink" font-size="13" font-weight="600">Single-Thread Power-Cut Rate (cuts / second, axis starts at 0)</text>
-  <text x="634" y="188" class="mono muted" font-size="10">Criterion (n = 100, 95% CI) &amp; 100,000 WAL sweep (load avg 7.38-7.52)</text>
+  <text x="634" y="188" class="mono muted" font-size="10">Criterion (n = 100, 95% CI) &amp; 100,000-power-cut sweep (load avg 7.38-7.52)</text>
 
   <g class="mono muted" font-size="10">
     <line x1="780" y1="204" x2="780" y2="314" class="rule"/>
