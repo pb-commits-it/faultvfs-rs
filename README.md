@@ -2,7 +2,7 @@
 
 **Deterministic power-cut virtual filesystem, monotonic clock, and Zeller `ddmin` crash-trace minimizer for Rust storage engines.**
 
-`faultvfs` (`#![forbid(unsafe_code)]`, `0` mandatory runtime dependencies, MSRV `1.85`) models the gap between a live POSIX page cache and a physical `512 B` / `4096 B` block device across sudden power loss. Storage writers run deterministic workloads in memory, fork post-crash disk images at **1.49M cuts/s** wall (**370.4k** full WAL recoveries/CPU-s) on one CPU thread without mutating live pre-crash state, serialize self-contained `FVFS\x01` traces with Castagnoli CRC-32C integrity, and shrink 500-operation failures down to `3`–`5` operations and `1` dirty-sector bit in **`1.25 ms`**.
+`faultvfs` (`v0.1.0`, `#![forbid(unsafe_code)]`, `0` mandatory runtime dependencies, MSRV `1.85`) models the gap between a live POSIX page cache and a physical `512 B` / `4096 B` block device across sudden power loss. Storage writers run deterministic workloads in memory, fork post-crash disk images at **1.49M cuts/s** wall (**370.4k** full WAL recoveries/CPU-s) on one CPU thread without mutating live pre-crash state, serialize self-contained `FVFS\x01` traces with Castagnoli CRC-32C integrity, and shrink 500-operation failures down to `3`–`5` operations and `1` dirty-sector bit in **`1.25 ms`**.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/faultvfs-plate-dark.svg">
