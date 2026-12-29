@@ -1050,3 +1050,626 @@ fn test_architecture_plates_embed_woff2_fonts_under_250kb() {
         verify_embedded_woff2_data_uris(&svg_text, rel_svg);
     }
 }
+
+const IBM_PLEX_MONO_REGULAR_2_5_0_SHA256: &str =
+    "ba204497f16b6d334cee9d1e963a831b73e3a56e1d6300a8489d18df7214b350";
+const IBM_PLEX_MONO_REGULAR_2_5_0_BYTES: usize = 49_248;
+const IBM_PLEX_MONO_SEMIBOLD_2_5_0_SHA256: &str =
+    "6a825b4824c01cbb401e829e5a066a1818411bcb3538b5a5792c5ca9b82343c3";
+const IBM_PLEX_MONO_SEMIBOLD_2_5_0_BYTES: usize = 50_600;
+
+fn parse_ddmin_bench_trace_ops(bench_src: &str) -> Option<usize> {
+    let needle = "const DDMIN_BENCH_TRACE_OPS: usize = ";
+    let idx = bench_src.find(needle)?;
+    let rest = &bench_src[idx + needle.len()..];
+    let end = rest.find(';')?;
+    rest[..end].trim().replace('_', "").parse::<usize>().ok()
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.len() % 4 != 0 {
+        return Err(format!("invalid base64 length {}", clean.len()));
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks_exact(4) {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            vals[i] = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' if i >= 2 => {
+                    pad += 1;
+                    0
+                }
+                _ => return Err(format!("invalid base64 byte 0x{b:02x}")),
+            };
+        }
+        if pad > 0 && (pad > 2 || (pad == 1 && chunk[3] != b'=') || (pad == 2 && chunk[2] != b'='))
+        {
+            return Err("malformed base64 padding".to_string());
+        }
+        out.push((vals[0] << 2) | (vals[1] >> 4));
+        if pad < 2 {
+            out.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if pad < 1 {
+            out.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    Ok(out)
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        hex.push_str(&format!("{word:08x}"));
+    }
+    hex
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EmbeddedFontFace {
+    family: String,
+    weight: String,
+    bytes: Vec<u8>,
+}
+
+fn extract_embedded_font_faces(svg: &str, svg_name: &str) -> Vec<EmbeddedFontFace> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = svg[pos..].find("@font-face") {
+        let start = pos + rel;
+        let Some(brace_open) = svg[start..].find('{').map(|o| start + o) else {
+            break;
+        };
+        let Some(brace_close) = svg[brace_open..].find('}').map(|o| brace_open + o) else {
+            break;
+        };
+        let rule = &svg[brace_open + 1..brace_close];
+        let fam_prefix = "font-family:";
+        let fam_start = rule
+            .find(fam_prefix)
+            .expect("each @font-face rule must specify font-family")
+            + fam_prefix.len();
+        let fam_end = rule[fam_start..]
+            .find(';')
+            .expect("font-family must end with ';'")
+            + fam_start;
+        let family = rule[fam_start..fam_end]
+            .trim()
+            .trim_matches(['"', '\''])
+            .to_string();
+
+        let wt_prefix = "font-weight:";
+        let wt_start = rule
+            .find(wt_prefix)
+            .expect("each @font-face rule must specify font-weight")
+            + wt_prefix.len();
+        let wt_end = rule[wt_start..]
+            .find(';')
+            .expect("font-weight must end with ';'")
+            + wt_start;
+        let weight = rule[wt_start..wt_end].trim().to_string();
+
+        let data_prefix = "data:font/woff2;base64,";
+        let b64_start = rule.find(data_prefix).unwrap_or_else(|| {
+            panic!("{svg_name}: @font-face {family} {weight} missing WOFF2 URI")
+        }) + data_prefix.len();
+        let b64_end = rule[b64_start..]
+            .find(['"', '\'', ')'])
+            .map(|o| b64_start + o)
+            .unwrap_or(rule.len());
+        let bytes = decode_base64(&rule[b64_start..b64_end]).unwrap_or_else(|e| {
+            panic!("{svg_name}: invalid base64 in @font-face {family} {weight}: {e}")
+        });
+        out.push(EmbeddedFontFace {
+            family,
+            weight,
+            bytes,
+        });
+        pos = brace_close + 1;
+    }
+    out
+}
+
+fn verify_xml_comments_strict(svg: &str, svg_name: &str) {
+    let mut pos = 0usize;
+    while let Some(rel) = svg[pos..].find("<!--") {
+        let start = pos + rel + 4;
+        let Some(end_rel) = svg[start..].find("-->") else {
+            panic!("{svg_name}: unterminated XML comment at byte {start}");
+        };
+        let body = &svg[start..start + end_rel];
+        assert!(
+            !body.contains("--"),
+            "{svg_name}: XML 1.0 §2.5 violation — '--' inside XML comment: {body:?}"
+        );
+        assert!(
+            !body.ends_with('-'),
+            "{svg_name}: XML 1.0 §2.5 violation — XML comment ends with '--->' : {body:?}"
+        );
+        pos = start + end_rel + 3;
+    }
+}
+
+fn verify_xml_text_escaping(raw_text: &str, svg_name: &str) {
+    assert!(
+        !raw_text.contains('<'),
+        "{svg_name}: unescaped '<' inside <metadata id=\"font-license\">"
+    );
+    let mut pos = 0usize;
+    while let Some(rel) = raw_text[pos..].find('&') {
+        let start = pos + rel;
+        let after = &raw_text[start + 1..];
+        let Some(semi) = after.find(';') else {
+            panic!("{svg_name}: unescaped '&' inside <metadata id=\"font-license\">");
+        };
+        let ent = &after[..semi];
+        let valid = matches!(ent, "amp" | "lt" | "gt" | "quot" | "apos")
+            || (ent.starts_with("#x")
+                && ent.len() > 2
+                && ent[2..].bytes().all(|b| b.is_ascii_hexdigit()))
+            || (ent.starts_with('#')
+                && ent.len() > 1
+                && ent[1..].bytes().all(|b| b.is_ascii_digit()));
+        assert!(
+            valid,
+            "{svg_name}: invalid XML entity '&{ent};' inside <metadata id=\"font-license\">"
+        );
+        pos = start + 1 + semi + 1;
+    }
+}
+
+#[test]
+fn test_ddmin_bench_trace_len_matches_readme_and_plates() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bench_src = std::fs::read_to_string(root.join("benches/power_cuts.rs"))
+        .expect("benches/power_cuts.rs must exist");
+    let expected_ops = parse_ddmin_bench_trace_ops(&bench_src)
+        .expect("benches/power_cuts.rs must pin `const DDMIN_BENCH_TRACE_OPS: usize = <N>;`");
+    assert_eq!(
+        expected_ops, 571,
+        "Option A pins DDMIN_BENCH_TRACE_OPS to the exact 571-op measured workload"
+    );
+    assert!(
+        bench_src.contains("assert_eq!(trace.records.len(), DDMIN_BENCH_TRACE_OPS)"),
+        "benches/power_cuts.rs must assert exact trace.records.len() == DDMIN_BENCH_TRACE_OPS"
+    );
+    assert!(
+        bench_src.contains("assert_eq!(min.ops.len(), 3)")
+            && bench_src.contains("assert_eq!(min.mask.landed_count(), 0)"),
+        "benches/power_cuts.rs must assert exact min.ops.len() == 3 and mask.landed_count() == 0"
+    );
+    assert!(
+        !bench_src.contains("< 500"),
+        "benches/power_cuts.rs must not retain the dead `< 500` padding loop"
+    );
+
+    let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md must exist");
+    let expected_readme_tokens = [
+        format!("`{expected_ops}`-op"),
+        format!("`{expected_ops}` ops -> `3` ops"),
+        format!("| `{expected_ops}` ops |"),
+    ];
+    for token in expected_readme_tokens {
+        assert!(
+            readme.contains(&token),
+            "README.md missing expected ddmin trace length claim {token:?}"
+        );
+    }
+    for stale in [
+        "500-operation",
+        "500-op",
+        "500 -> 3",
+        "`500` random ops",
+        "| `500` ops |",
+    ] {
+        assert!(
+            !readme.contains(stale),
+            "README.md still contains stale 500-op claim {stale:?}"
+        );
+    }
+
+    for rel_svg in [
+        "assets/faultvfs-plate.svg",
+        "assets/faultvfs-plate-dark.svg",
+    ] {
+        let svg_text = std::fs::read_to_string(root.join(rel_svg)).expect("plate SVG must exist");
+        let visible: Vec<String> = extract_svg_elements(&svg_text, "text")
+            .into_iter()
+            .map(|n| n.text)
+            .collect();
+        let joined = visible.join("\n");
+        let want_panel1 = format!("ddmin: {expected_ops} -> 3 ops in 1.25 ms");
+        let want_panel3 = format!("ddmin {expected_ops}-op shrink: 1.25 ms");
+        assert!(
+            joined.contains(&want_panel1),
+            "{rel_svg}: missing updated Panel 1 label {want_panel1:?}"
+        );
+        assert!(
+            joined.contains(&want_panel3),
+            "{rel_svg}: missing updated Panel 3 label {want_panel3:?}"
+        );
+        for stale in ["500 -> 3", "500-op", "500-operation"] {
+            assert!(
+                !joined.contains(stale),
+                "{rel_svg}: still contains stale claim {stale:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_readme_separates_timed_ddmin_benchmark_from_trophy_case() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md must exist");
+    let units = split_readme_units(&readme);
+    let prose: Vec<&str> = units
+        .iter()
+        .filter(|u| !u.body.starts_with('|'))
+        .map(|u| u.body.as_str())
+        .collect();
+
+    for sentence in &prose {
+        if sentence.contains("1.25 ms") {
+            assert!(
+                !sentence.contains("1 dirty-sector")
+                    && !sentence.contains("3–5")
+                    && !sentence.contains("3-5")
+                    && !sentence.contains("19-op"),
+                "README prose conflates timed 1.25 ms benchmark with trophy case in one sentence: {sentence:?}"
+            );
+        }
+    }
+
+    let has_timed_ddmin_sentence = prose.iter().any(|s| {
+        s.contains("ddmin")
+            && s.contains("571-op")
+            && s.contains("3 ops")
+            && s.contains("0 dirty-sector")
+            && s.contains("1.25 ms")
+    });
+    assert!(
+        has_timed_ddmin_sentence,
+        "README must include a dedicated prose sentence for the timed 571-op -> 3 ops (0 dirty-sector, 1.25 ms) ddmin benchmark"
+    );
+
+    let has_trophy_sentence = prose.iter().any(|s| {
+        s.contains("ZeroTerminatedWal")
+            && s.contains("19-op")
+            && s.contains("5 ops")
+            && s.contains("1 dirty-sector")
+            && !s.contains("1.25 ms")
+    });
+    assert!(
+        has_trophy_sentence,
+        "README must include a separate untimed prose sentence for ZeroTerminatedWal (19-op -> 5 ops, 1 dirty-sector mask bit)"
+    );
+}
+
+#[test]
+fn test_svg_xml_well_formed_and_ofl_notices_present() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    for rel_svg in [
+        "assets/faultvfs-plate.svg",
+        "assets/faultvfs-plate-dark.svg",
+    ] {
+        let svg_text = std::fs::read_to_string(root.join(rel_svg)).expect("plate SVG must exist");
+        verify_xml_comments_strict(&svg_text, rel_svg);
+
+        let open_tag = "<metadata id=\"font-license\">";
+        let close_tag = "</metadata>";
+        let open_count = svg_text.matches(open_tag).count();
+        assert_eq!(
+            open_count, 1,
+            "{rel_svg}: expected exactly one {open_tag} element, found {open_count}"
+        );
+        let start = svg_text.find(open_tag).unwrap() + open_tag.len();
+        let end = svg_text[start..]
+            .find(close_tag)
+            .map(|o| start + o)
+            .unwrap_or_else(|| panic!("{rel_svg}: unclosed {open_tag}"));
+        let raw_meta = &svg_text[start..end];
+        verify_xml_text_escaping(raw_meta, rel_svg);
+
+        let decoded_meta = decode_xml_entities(raw_meta);
+        for required in [
+            "SIL OPEN FONT LICENSE Version 1.1",
+            "PREAMBLE",
+            "DEFINITIONS",
+            "PERMISSION & CONDITIONS",
+            "TERMINATION",
+            "DISCLAIMER",
+            "Copyright 2022 The Instrument Serif Project Authors",
+            "Copyright 2022 The Inter Project Authors",
+            "Copyright © 2017 IBM Corp. with Reserved Font Name \"Plex\"",
+        ] {
+            assert!(
+                decoded_meta.contains(required),
+                "{rel_svg}: <metadata id=\"font-license\"> missing {required:?}"
+            );
+        }
+    }
+
+    let notices_path = root.join("THIRD_PARTY_NOTICES.md");
+    assert!(
+        notices_path.is_file(),
+        "THIRD_PARTY_NOTICES.md must exist at repository root"
+    );
+    let notices = std::fs::read_to_string(&notices_path).expect("read THIRD_PARTY_NOTICES.md");
+    for required in [
+        "Instrument Serif",
+        "Inter Tight",
+        "IBM Plex Mono",
+        "@ibm/plex-mono@2.5.0",
+        "Copyright 2022 The Instrument Serif Project Authors",
+        "Copyright 2022 The Inter Project Authors",
+        "Copyright © 2017 IBM Corp. with Reserved Font Name \"Plex\"",
+        IBM_PLEX_MONO_REGULAR_2_5_0_SHA256,
+        IBM_PLEX_MONO_SEMIBOLD_2_5_0_SHA256,
+        "SIL OPEN FONT LICENSE Version 1.1",
+        "PREAMBLE",
+        "DEFINITIONS",
+        "PERMISSION & CONDITIONS",
+        "TERMINATION",
+        "DISCLAIMER",
+    ] {
+        assert!(
+            notices.contains(required),
+            "THIRD_PARTY_NOTICES.md missing required notice text {required:?}"
+        );
+    }
+
+    let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md must exist");
+    let license_idx = readme
+        .find("## License")
+        .expect("README.md must contain ## License section");
+    let license_sec = &readme[license_idx..];
+    for required in [
+        "MIT",
+        "LICENSE",
+        "SIL OFL 1.1",
+        "THIRD_PARTY_NOTICES.md",
+        "<metadata id=\"font-license\">",
+    ] {
+        assert!(
+            license_sec.contains(required),
+            "README.md ## License section missing {required:?}"
+        );
+    }
+}
+
+#[test]
+fn test_embedded_woff2_rfn_compliance() {
+    // Self-check pure-Rust SHA-256 against NIST FIPS 180-4 test vectors.
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let plate_paths = [
+        "assets/faultvfs-plate.svg",
+        "assets/faultvfs-plate-dark.svg",
+    ];
+    let mut all_faces: Vec<Vec<EmbeddedFontFace>> = Vec::new();
+
+    for rel_svg in plate_paths {
+        let raw_bytes = std::fs::read(root.join(rel_svg)).expect("plate SVG must exist");
+        assert!(
+            raw_bytes.len() < MAX_PLATE_BYTES,
+            "{rel_svg}: {} bytes exceeds MAX_PLATE_BYTES ({MAX_PLATE_BYTES})",
+            raw_bytes.len()
+        );
+        let svg_text = String::from_utf8(raw_bytes).expect("plate SVG must be UTF-8");
+
+        // Ensure zero external HTTP/HTTPS fetches inside <style>.
+        let style_start = svg_text.find("<style>").expect("SVG must have <style>");
+        let style_end = svg_text[style_start..]
+            .find("</style>")
+            .map(|o| style_start + o)
+            .expect("SVG must close </style>");
+        let style_body = &svg_text[style_start..style_end];
+        assert!(
+            !style_body.contains("http://")
+                && !style_body.contains("https://")
+                && !style_body.contains("@import"),
+            "{rel_svg}: <style> must not perform external network fetches"
+        );
+
+        let faces = extract_embedded_font_faces(&svg_text, rel_svg);
+        assert_eq!(
+            faces.len(),
+            5,
+            "{rel_svg}: expected 5 embedded WOFF2 @font-face rules, found {}",
+            faces.len()
+        );
+
+        let mut saw_mono_400 = false;
+        let mut saw_mono_600 = false;
+        for face in &faces {
+            assert!(
+                face.bytes.starts_with(b"wOF2"),
+                "{rel_svg}: {} {} does not start with wOF2 magic",
+                face.family,
+                face.weight
+            );
+            if face.family == "IBM Plex Mono" && face.weight == "400" {
+                saw_mono_400 = true;
+                assert_eq!(
+                    face.bytes.len(),
+                    IBM_PLEX_MONO_REGULAR_2_5_0_BYTES,
+                    "{rel_svg}: IBM Plex Mono 400 byte size mismatch"
+                );
+                assert_eq!(
+                    sha256_hex(&face.bytes),
+                    IBM_PLEX_MONO_REGULAR_2_5_0_SHA256,
+                    "{rel_svg}: IBM Plex Mono 400 must match official unmodified @ibm/plex-mono@2.5.0 complete/woff2/IBMPlexMono-Regular.woff2"
+                );
+            } else if face.family == "IBM Plex Mono" && face.weight == "600" {
+                saw_mono_600 = true;
+                assert_eq!(
+                    face.bytes.len(),
+                    IBM_PLEX_MONO_SEMIBOLD_2_5_0_BYTES,
+                    "{rel_svg}: IBM Plex Mono 600 byte size mismatch"
+                );
+                assert_eq!(
+                    sha256_hex(&face.bytes),
+                    IBM_PLEX_MONO_SEMIBOLD_2_5_0_SHA256,
+                    "{rel_svg}: IBM Plex Mono 600 must match official unmodified @ibm/plex-mono@2.5.0 complete/woff2/IBMPlexMono-SemiBold.woff2"
+                );
+            }
+        }
+        assert!(
+            saw_mono_400 && saw_mono_600,
+            "{rel_svg}: expected both IBM Plex Mono 400 and 600 @font-face entries"
+        );
+        all_faces.push(faces);
+    }
+
+    assert_eq!(
+        all_faces[0], all_faces[1],
+        "light and dark SVG plates must embed byte-for-byte identical WOFF2 font blobs"
+    );
+}

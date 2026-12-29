@@ -2,7 +2,7 @@
 
 **Deterministic power-cut virtual filesystem, monotonic clock, and Zeller `ddmin` crash-trace minimizer for Rust storage engines.**
 
-`faultvfs` (`v0.1.0`, `#![forbid(unsafe_code)]`, `0` mandatory runtime dependencies, MSRV `1.85`) models the gap between a live POSIX page cache and a physical `512 B` / `4096 B` block device across sudden power loss. Storage writers run deterministic workloads in memory, fork post-crash disk images at **1.49M cuts/s** wall (**370.4k** full WAL recoveries/CPU-s) on one CPU thread without mutating live pre-crash state, serialize self-contained `FVFS\x01` traces with Castagnoli CRC-32C integrity, and shrink 500-operation failures down to `3`–`5` operations and `1` dirty-sector bit in **`1.25 ms`**.
+`faultvfs` (`v0.1.0`, `#![forbid(unsafe_code)]`, `0` mandatory runtime dependencies, MSRV `1.85`) models the gap between a live POSIX page cache and a physical `512 B` / `4096 B` block device across sudden power loss. Storage writers run deterministic workloads in memory, fork post-crash disk images at **1.49M cuts/s** wall (**370.4k** full WAL recoveries/CPU-s) on one CPU thread without mutating live pre-crash state, serialize self-contained `FVFS\x01` traces with Castagnoli CRC-32C integrity, and minimize failing traces with Zeller's `ddmin`. In the timed Criterion benchmark, `ddmin` shrinks a `571`-op unsynced-rename trace to `3` ops (`0` dirty-sector mask bits) in **`1.25 ms`**. In the untimed `ZeroTerminatedWal` trophy workload, it shrinks a `19`-op torn-write trace to `5` ops and `1` dirty-sector mask bit (while `NaiveRenameKv` shrinks `30` ops to `3` ops).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/faultvfs-plate-dark.svg">
@@ -76,7 +76,7 @@ Recorded on a single CPU thread (AMD Ryzen 7 9700X, 16-thread Linux host under l
 | **`ZeroTerminatedWal`** | Pre-allocated zero-extended WAL without frame checksum | `32` (`< 200`) | `19 -> 5` ops (`1` mask bit) | Caught silent zero-hole / out-of-order sector tear |
 | **`HardenedCrcWal`** | Sector-aligned `CRC-32C` + length + `sync_all` + `sync_dir` (`100` workloads x `1,000` seeds) | `100,000` | `0` failures | **`0` violations in `0.270 s` CPU / `0.269 s` wall** (`370,370` cuts/CPU-s; `371,747` cuts/wall-s) |
 | **`crash_fork` kernel** | Criterion `n = 100` samples (`10,000` iters, `512 B` sectors, wall-clock) | `1,000` / iter | — | **`672.63 us`** (`95% CI [663.13, 684.33] us`, **`1.487M` cuts/s** wall) |
-| **`ddmin` trace shrink** | Criterion `n = 100` samples (`500` random ops -> `3` ops, per-`Pwrite` rollback) | `500` ops | `3` ops (`100%` replay-valid) | **`1.2517 ms`** (`1.25 ms`, `95% CI [1.2125, 1.2999] ms`) |
+| **`ddmin` trace shrink** | Criterion `n = 100` samples (`571` ops -> `3` ops, per-`Pwrite` rollback) | `571` ops | `3` ops (`0` mask bits, `100%` replay-valid) | **`1.2517 ms`** (`1.25 ms`, `95% CI [1.2125, 1.2999] ms`) |
 
 ## Verification
 
@@ -123,4 +123,6 @@ Optional `serde` serialization on `OpTrace`, `MinimizedFailure`, and `FaultSched
 
 ## License
 
-MIT — Copyright (c) 2026 Paul E. Bergeron.
+The `faultvfs` Rust crate (`src/`, `tests/`, `benches/`, `scripts/`) is licensed under the **MIT License** — Copyright (c) 2026 Paul E. Bergeron (see [`LICENSE`](LICENSE)).
+
+The architecture plates in `assets/faultvfs-plate.svg` and `assets/faultvfs-plate-dark.svg` embed WOFF2 fonts licensed under the **SIL Open Font License 1.1 (SIL OFL 1.1)**; full copyright notices, Reserved Font Name statements, and license text are included in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and inside each SVG's `<metadata id="font-license">` element.

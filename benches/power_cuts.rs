@@ -23,7 +23,9 @@ fn build_pre_crash_wal() -> SimFs {
     fs
 }
 
-fn build_500_op_failing_trace() -> faultvfs::OpTrace {
+const DDMIN_BENCH_TRACE_OPS: usize = 571;
+
+fn build_571_op_failing_trace() -> faultvfs::OpTrace {
     let cfg = SimConfig {
         sector_size: SectorSize::B4096,
         max_sectors: 2048,
@@ -55,12 +57,9 @@ fn build_500_op_failing_trace() -> faultvfs::OpTrace {
             fs.rename("/target.tmp", "/target.db").unwrap();
         }
     }
-    while fs.trace().records.len() < 500 {
-        let fd = fs.open("/pad.dat", OpenOpts::read_write_create()).unwrap();
-        fs.pwrite(fd, 0, b"pad").unwrap();
-        fs.close(fd).unwrap();
-    }
-    fs.trace().with_crash_seed(13)
+    let trace = fs.trace().with_crash_seed(13);
+    assert_eq!(trace.records.len(), DDMIN_BENCH_TRACE_OPS);
+    trace
 }
 
 fn bench_power_cuts_and_shrink(c: &mut Criterion) {
@@ -82,9 +81,9 @@ fn bench_power_cuts_and_shrink(c: &mut Criterion) {
     });
     g_cuts.finish();
 
-    let full_trace = build_500_op_failing_trace();
+    let full_trace = build_571_op_failing_trace();
     let mut g_shrink = c.benchmark_group("ddmin_shrink");
-    g_shrink.bench_function("shrink_500_op_trace", |b| {
+    g_shrink.bench_function("shrink_571_op_trace", |b| {
         b.iter_batched(
             || full_trace.clone(),
             |trace| {
@@ -95,7 +94,8 @@ fn bench_power_cuts_and_shrink(c: &mut Criterion) {
                         Err("missing /target.db".into())
                     }
                 });
-                assert!(min.ops.len() <= 5);
+                assert_eq!(min.ops.len(), 3);
+                assert_eq!(min.mask.landed_count(), 0);
                 black_box(min)
             },
             BatchSize::SmallInput,

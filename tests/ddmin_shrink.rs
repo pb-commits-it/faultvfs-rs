@@ -6,7 +6,7 @@ use faultvfs::{
 };
 
 #[test]
-fn ddmin_shrinks_500_op_workload_with_hidden_unsynced_rename_to_at_most_5_ops() {
+fn ddmin_shrinks_571_op_workload_with_hidden_unsynced_rename_to_3_ops() {
     let cfg = SimConfig {
         sector_size: SectorSize::B4096,
         max_sectors: 2048,
@@ -17,7 +17,7 @@ fn ddmin_shrinks_500_op_workload_with_hidden_unsynced_rename_to_at_most_5_ops() 
     let mut rng = SplitMix64::new(777);
     let root = fs.open_dir("/").unwrap(); // op 1
 
-    // Generate noise operations so total recorded ops == 500, with 1 hidden unsynced rename near op 380.
+    // Generate 571 recorded ops (1 + 98*5 + 75 + 5 = 571), with 1 hidden unsynced rename at op #461.
     for step in 0..98 {
         let key = format!("/noise_{}.dat", rng.next_usize(16));
         let tmp = format!("/noise_{}.tmp", rng.next_usize(16));
@@ -41,16 +41,11 @@ fn ddmin_shrinks_500_op_workload_with_hidden_unsynced_rename_to_at_most_5_ops() 
             fs.rename("/critical.tmp", "/critical.db").unwrap();
         }
     }
-    while fs.trace().records.len() < 500 {
-        let fd = fs.open("/pad.dat", OpenOpts::read_write_create()).unwrap();
-        fs.pwrite(fd, 0, b"pad").unwrap();
-        fs.close(fd).unwrap();
-    }
-
     let full_trace = fs.trace().with_crash_seed(13);
-    assert!(
-        full_trace.records.len() >= 500,
-        "expected >= 500 ops, got {}",
+    assert_eq!(
+        full_trace.records.len(),
+        571,
+        "expected 571 ops, got {}",
         full_trace.records.len()
     );
 
@@ -71,12 +66,14 @@ fn ddmin_shrinks_500_op_workload_with_hidden_unsynced_rename_to_at_most_5_ops() 
         "ddmin took {} ms (budget < 500 ms)",
         elapsed.as_millis()
     );
-    assert!(
-        minimized.ops.len() <= 5,
-        "expected <= 5 minimized ops, got {}: {:?}",
+    assert_eq!(
+        minimized.ops.len(),
+        3,
+        "expected 3 minimized ops, got {}: {:?}",
         minimized.ops.len(),
         minimized.ops
     );
+    assert_eq!(minimized.mask.landed_count(), 0);
 
     // Verify FVFS\x01 round-trip and replay validity of minimized trace.
     let wire = minimized.trace.encode();
