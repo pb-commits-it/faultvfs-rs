@@ -383,11 +383,25 @@ impl<'a> Parser<'a> {
                     out.push(c as char);
                     self.pos += 1;
                 }
-                _ => {
-                    // Valid UTF-8 multi-byte character from input `&str`.
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                b => {
+                    // Decode one multi-byte UTF-8 character in O(1) time (<= 4 bytes) without re-validating the tail.
+                    let width = if b >= 0xF0 {
+                        4
+                    } else if b >= 0xE0 {
+                        3
+                    } else if b >= 0xC2 {
+                        2
+                    } else {
+                        return Err(String::from("invalid UTF-8 lead byte in JSON string"));
+                    };
+                    let end = self.pos.saturating_add(width);
+                    let slice = self
+                        .bytes
+                        .get(self.pos..end)
+                        .ok_or_else(|| String::from("truncated UTF-8 sequence in JSON string"))?;
+                    let s = std::str::from_utf8(slice)
                         .map_err(|_| String::from("invalid UTF-8 in JSON string"))?;
-                    let ch = rest
+                    let ch = s
                         .chars()
                         .next()
                         .ok_or_else(|| String::from("unterminated JSON string"))?;

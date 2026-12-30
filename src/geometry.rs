@@ -90,7 +90,9 @@ impl TornSectorMask {
     }
 
     /// Attaches per-slot sub-sector byte-prefix split points (`1 <= split < sector_size`) for
-    /// [`TornPolicy::PartialSectorReorder`]. Entries targeting unlanded slots or `split == 0` are ignored.
+    /// [`TornPolicy::PartialSectorReorder`]. Entries targeting unlanded slots or `split == 0` are
+    /// ignored here; trace encoders also omit splits `>= sector_size` canonically to match crash
+    /// materialization semantics.
     pub fn with_partial_splits(mut self, partial_splits: BTreeMap<usize, u16>) -> Self {
         self.partial_splits = partial_splits
             .into_iter()
@@ -100,11 +102,12 @@ impl TornSectorMask {
     }
 
     /// Attaches per-directory pending dentry prefix lengths (`dir_inode -> prefix_len`) for
-    /// [`TornPolicy::PartialSectorReorder`]. Zero-length prefixes are omitted canonically.
+    /// [`TornPolicy::PartialSectorReorder`]. Zero inode IDs, zero-length prefixes, and prefix
+    /// lengths exceeding `u32::MAX` are omitted canonically.
     pub fn with_dir_dentry_prefixes(mut self, dir_dentry_prefixes: BTreeMap<u64, usize>) -> Self {
         self.dir_dentry_prefixes = dir_dentry_prefixes
             .into_iter()
-            .filter(|&(dir_ino, prefix)| dir_ino > 0 && prefix > 0)
+            .filter(|&(dir_ino, prefix)| dir_ino > 0 && prefix > 0 && u32::try_from(prefix).is_ok())
             .collect();
         self
     }

@@ -114,16 +114,17 @@ impl FtraceDocument {
         push_checked_line(&mut out, &line, &mut body_crc, &mut line_count)?;
 
         // Lines 2..=record_count+1: ops
+        let sector_size = self.trace.config.sector_size;
         for (seq, rec) in self.trace.records.iter().enumerate() {
             line.clear();
-            encode_op_line(&mut line, seq as u32, rec)?;
+            encode_op_line(&mut line, seq as u32, rec, sector_size)?;
             push_checked_line(&mut out, &line, &mut body_crc, &mut line_count)?;
         }
 
         // Optional crash_mask line
         if let Some(mask) = &self.trace.crash_mask {
             line.clear();
-            encode_crash_mask_line(&mut line, self.trace.crash_seed, mask)?;
+            encode_crash_mask_line(&mut line, self.trace.crash_seed, mask, sector_size)?;
             push_checked_line(&mut out, &line, &mut body_crc, &mut line_count)?;
         }
 
@@ -527,13 +528,18 @@ fn decode_header_line(
     ))
 }
 
-fn encode_mask_fields(out: &mut String, mask: &TornSectorMask) -> Result<(), Error> {
+fn encode_mask_fields(
+    out: &mut String,
+    mask: &TornSectorMask,
+    sector_size: SectorSize,
+) -> Result<(), Error> {
     let bits = mask.bits();
     if bits.len() > MAX_TRACE_RECORDS as usize {
         return Err(Error::RecordLimitExceeded(
             bits.len().min(u32::MAX as usize) as u32,
         ));
     }
+    let sec_bytes = sector_size.bytes();
     let _ = write!(out, "\"bit_len\":{},\"set_bits\":[", bits.len());
     let mut first = true;
     for (idx, &b) in bits.iter().enumerate() {
@@ -546,28 +552,44 @@ fn encode_mask_fields(out: &mut String, mask: &TornSectorMask) -> Result<(), Err
         }
     }
     out.push_str("],\"corrupt_tail\":");
-    match mask.corrupt_tail() {
+    let eff_tail = mask
+        .corrupt_tail()
+        .filter(|&(idx, xor)| xor != 0 && bits.get(idx).copied().unwrap_or(false));
+    match eff_tail {
         Some((slot, xor_mask)) => {
             let _ = write!(out, "{{\"slot\":{slot},\"xor_mask\":{xor_mask}}}");
         }
         None => out.push_str("null"),
     }
     out.push_str(",\"partial_splits\":[");
-    for (i, (&slot, &prefix_bytes)) in mask.partial_splits().iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+    let mut first_split = true;
+    for (&slot, &prefix_bytes) in mask.partial_splits() {
+        if bits.get(slot).copied().unwrap_or(false)
+            && prefix_bytes > 0
+            && usize::from(prefix_bytes) < sec_bytes
+        {
+            if !first_split {
+                out.push(',');
+            }
+            first_split = false;
+            let _ = write!(out, "{{\"slot\":{slot},\"prefix_bytes\":{prefix_bytes}}}");
         }
-        let _ = write!(out, "{{\"slot\":{slot},\"prefix_bytes\":{prefix_bytes}}}");
     }
     out.push_str("],\"dir_dentry_prefixes\":[");
-    for (i, (&dir_inode, &prefix_len)) in mask.dir_dentry_prefixes().iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+    let mut first_dir = true;
+    for (&dir_inode, &prefix_len) in mask.dir_dentry_prefixes() {
+        if dir_inode > 0 && prefix_len > 0 {
+            if let Ok(pref_u32) = u32::try_from(prefix_len) {
+                if !first_dir {
+                    out.push(',');
+                }
+                first_dir = false;
+                let _ = write!(
+                    out,
+                    "{{\"dir_inode\":\"{dir_inode}\",\"prefix_len\":{pref_u32}}}"
+                );
+            }
         }
-        let _ = write!(
-            out,
-            "{{\"dir_inode\":\"{dir_inode}\",\"prefix_len\":{prefix_len}}}"
-        );
     }
     out.push(']');
     Ok(())
@@ -686,12 +708,13 @@ fn encode_crash_mask_line(
     out: &mut String,
     crash_seed: u64,
     mask: &TornSectorMask,
+    sector_size: SectorSize,
 ) -> Result<(), Error> {
     let _ = write!(
         out,
         "{{\"type\":\"crash_mask\",\"crash_seed\":\"{crash_seed}\","
     );
-    encode_mask_fields(out, mask)?;
+    encode_mask_fields(out, mask, sector_size)?;
     out.push('}');
     Ok(())
 }
@@ -759,7 +782,12 @@ fn decode_minimized_meta_line(obj: &BTreeMap<String, JsonValue>) -> Result<Minim
     })
 }
 
-fn encode_op_line(out: &mut String, seq: u32, rec: &OpRecord) -> Result<(), Error> {
+fn encode_op_line(
+    out: &mut String,
+    seq: u32,
+    rec: &OpRecord,
+    sector_size: SectorSize,
+) -> Result<(), Error> {
     let _ = write!(
         out,
         "{{\"type\":\"op\",\"seq\":{seq},\"expected_ok\":{},\"op\":",
@@ -886,7 +914,7 @@ fn encode_op_line(out: &mut String, seq: u32, rec: &OpRecord) -> Result<(), Erro
         }
         OpKind::Crash { crash_seed, mask } => {
             let _ = write!(out, "\"crash\",\"crash_seed\":\"{crash_seed}\",\"mask\":{{");
-            encode_mask_fields(out, mask)?;
+            encode_mask_fields(out, mask, sector_size)?;
             out.push_str("}}");
         }
         OpKind::Link { src, dst } => {

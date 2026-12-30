@@ -3,11 +3,13 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Instant;
 
 use faultvfs::{
     replay_ftrace_file, replay_ftrace_jsonl, shrink_failing_trace, Error, FallocateMode, FaultRule,
-    FaultSchedule, FtraceDocument, OpTrace, OpenOpts, ReplayLimits, SectorSize, SimConfig, SimFs,
-    TornPolicy, TornSectorMask, MAX_FTRACE_FILE_BYTES, MAX_FTRACE_LINE_BYTES, MAX_TRACE_RECORDS,
+    FaultSchedule, FtraceDocument, MinimizedMeta, OpKind, OpRecord, OpTrace, OpenOpts,
+    ReplayLimits, SectorSize, SimConfig, SimFs, TornPolicy, TornSectorMask, MAX_FTRACE_FILE_BYTES,
+    MAX_FTRACE_LINE_BYTES, MAX_TRACE_RECORDS,
 };
 
 fn temp_file(name: &str) -> PathBuf {
@@ -449,4 +451,160 @@ fn faultvfs_replay_cli_exit_codes_0_2_3_4_and_b1_large_fallocate_anti_dos() {
     let _ = fs::remove_file(&div_path);
     assert_eq!(div_out.status.code(), Some(4));
     div_path.clear();
+}
+
+#[test]
+fn ftrace_jsonl_non_ascii_256kib_line_parses_in_linear_time() {
+    // Mix 2-byte ('é'), 3-byte ('中'), and 4-byte ('🦀') UTF-8 characters (> 256 KiB total).
+    let unit = "é中🦀";
+    let repeat_count = (256 * 1024) / unit.len() + 1;
+    let huge_non_ascii = unit.repeat(repeat_count);
+    assert!(huge_non_ascii.len() > 256 * 1024);
+
+    // 1. Valid 256 KiB non-ASCII minimized_meta round-trip must parse linearly in milliseconds.
+    let fs = SimFs::new(SimConfig::default(), 7);
+    let doc = FtraceDocument::new(fs.trace()).with_minimized_meta(MinimizedMeta {
+        failure_message: huge_non_ascii.clone(),
+        original_op_count: 10,
+        original_landed_bits: 1,
+        evaluations: 5,
+    });
+    let jsonl = doc.to_jsonl().expect("encode 256 KiB non-ASCII ftrace");
+
+    let t0 = Instant::now();
+    let decoded = FtraceDocument::from_jsonl(&jsonl).expect("decode 256 KiB non-ASCII ftrace");
+    let elapsed_valid = t0.elapsed();
+    assert_eq!(
+        decoded.minimized_meta.as_ref().unwrap().failure_message,
+        huge_non_ascii
+    );
+    assert!(
+        elapsed_valid.as_millis() < 500,
+        "256 KiB valid non-ASCII JSONL took {} ms (must be O(n), not quadratic)",
+        elapsed_valid.as_millis()
+    );
+
+    // 2. Crafted untrusted 256 KiB non-ASCII JSONL line must be rejected linearly in milliseconds.
+    let crafted = format!("{{\"type\":\"header\",\"msg\":\"{huge_non_ascii}\"}}\n");
+    let t1 = Instant::now();
+    let err = FtraceDocument::from_jsonl(&crafted);
+    let elapsed_crafted = t1.elapsed();
+    assert_eq!(err, Err(Error::TraceCorrupt));
+    assert!(
+        elapsed_crafted.as_millis() < 500,
+        "256 KiB crafted non-ASCII JSONL took {} ms (must be O(n), not quadratic)",
+        elapsed_crafted.as_millis()
+    );
+}
+
+#[test]
+fn public_api_non_canonical_masks_align_between_encoders_decoders_and_materialization() {
+    // L3: Public-API masks carrying out-of-range partial splits or prefix_len > u32::MAX must
+    // canonicalize identically across FVFS\x01 and .ftrace.jsonl encoders without panicking,
+    // decode cleanly in both codecs, and replay to the identical post-crash state_hash.
+    let cfg_512 = SimConfig {
+        sector_size: SectorSize::B512,
+        max_sectors: 64,
+        torn_policy: TornPolicy::PartialSectorReorder,
+        require_parent_dir_sync: true,
+    };
+    let mut fs = SimFs::new(cfg_512.clone(), 42);
+    let root = fs.open_dir("/").unwrap();
+    let fd = fs.open("/data.bin", OpenOpts::read_write_create()).unwrap();
+    fs.pwrite(fd, 0, &[0x11; 1024]).unwrap();
+    fs.sync_all(fd).unwrap();
+    fs.sync_dir(root).unwrap();
+    fs.pwrite(fd, 0, &[0xAA; 1024]).unwrap();
+
+    // Case 1: Mix of valid split (64 < 512), out-of-range split (512 == sector_size),
+    // and huge prefix_len (> u32::MAX on 64-bit) plus valid dir prefix.
+    let mut raw_dirs = BTreeMap::from([(1u64, 2usize)]);
+    if usize::BITS > 32 {
+        raw_dirs.insert(99u64, usize::MAX);
+    }
+    let mixed_mask = TornSectorMask::new(vec![true, true], None)
+        .with_partial_splits(BTreeMap::from([(0, 64), (1, 512)]))
+        .with_dir_dentry_prefixes(raw_dirs);
+    if usize::BITS > 32 {
+        assert!(
+            !mixed_mask.dir_dentry_prefixes().contains_key(&99),
+            "with_dir_dentry_prefixes must drop prefix_len > u32::MAX canonically"
+        );
+    }
+
+    let (direct_post, _) = fs.crash_fork_with_mask(9, mixed_mask.clone());
+    let trace = fs.trace().with_crash_mask(9, mixed_mask);
+
+    // Binary FVFS\x01 encode must not panic and must decode cleanly.
+    let bin = trace.encode();
+    let dec_bin = OpTrace::decode(&bin).expect("FVFS\\x01 decode must succeed");
+    assert_eq!(
+        dec_bin.crash_mask.as_ref().unwrap().partial_splits().len(),
+        1
+    );
+    assert_eq!(
+        dec_bin.crash_mask.as_ref().unwrap().partial_split(0),
+        Some(64)
+    );
+    assert_eq!(dec_bin.crash_mask.as_ref().unwrap().partial_split(1), None);
+
+    // .ftrace.jsonl encode must decode cleanly to the exact same canonical OpTrace!
+    let jsonl = trace.to_ftrace_jsonl().expect("ftrace encode must succeed");
+    let dec_jsonl = OpTrace::from_ftrace_jsonl(&jsonl).expect("ftrace decode must succeed");
+    assert_eq!(dec_bin, dec_jsonl);
+
+    let replayed = replay_ftrace_jsonl(&jsonl).expect("replay canonicalized trace");
+    assert_eq!(replayed.state_hash, direct_post.state_hash());
+
+    // Case 2: Mask whose ONLY extension entries are out-of-range splits (all filtered out -> empty ext!).
+    let only_oob_mask = TornSectorMask::new(vec![true, true], None)
+        .with_partial_splits(BTreeMap::from([(0, 512), (1, u16::MAX)]));
+    let trace_oob = fs.trace().with_crash_mask(10, only_oob_mask.clone());
+    let dec_oob_bin = OpTrace::decode(&trace_oob.encode())
+        .expect("all-OOB splits must omit empty 0x02 ext block and decode cleanly");
+    let dec_oob_jsonl = OpTrace::from_ftrace_jsonl(&trace_oob.to_ftrace_jsonl().unwrap())
+        .expect("all-OOB splits must decode cleanly in .ftrace.jsonl");
+    assert_eq!(dec_oob_bin, dec_oob_jsonl);
+    assert!(dec_oob_bin
+        .crash_mask
+        .as_ref()
+        .unwrap()
+        .partial_splits()
+        .is_empty());
+
+    // Case 3: Inline OpKind::Crash carrying out-of-range split also canonicalizes cleanly in both codecs.
+    let inline_trace = OpTrace::new(
+        cfg_512,
+        7,
+        vec![OpRecord {
+            kind: OpKind::Crash {
+                crash_seed: 3,
+                mask: only_oob_mask,
+            },
+            expected_ok: true,
+        }],
+    );
+    let dec_inline_bin =
+        OpTrace::decode(&inline_trace.encode()).expect("inline Crash binary decode");
+    let dec_inline_jsonl = OpTrace::from_ftrace_jsonl(&inline_trace.to_ftrace_jsonl().unwrap())
+        .expect("inline Crash jsonl decode");
+    assert_eq!(dec_inline_bin, dec_inline_jsonl);
+
+    // Case 4: Same split value (512) IS valid and preserved when trace sector_size is 4096 B!
+    let cfg_4096 = SimConfig {
+        sector_size: SectorSize::B4096,
+        max_sectors: 64,
+        torn_policy: TornPolicy::PartialSectorReorder,
+        require_parent_dir_sync: true,
+    };
+    let mask_4k =
+        TornSectorMask::new(vec![true], None).with_partial_splits(BTreeMap::from([(0, 512)]));
+    let trace_4k = OpTrace::new(cfg_4096, 1, Vec::new()).with_crash_mask(1, mask_4k);
+    let dec_4k_bin = OpTrace::decode(&trace_4k.encode()).unwrap();
+    let dec_4k_jsonl = OpTrace::from_ftrace_jsonl(&trace_4k.to_ftrace_jsonl().unwrap()).unwrap();
+    assert_eq!(
+        dec_4k_bin.crash_mask.as_ref().unwrap().partial_split(0),
+        Some(512)
+    );
+    assert_eq!(dec_4k_bin, dec_4k_jsonl);
 }

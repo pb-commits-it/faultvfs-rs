@@ -243,11 +243,11 @@ impl OpTrace {
             write_raw_frame(&mut out, 0x70, self.config.max_sectors, xor, &[])?;
         }
         for rec in &self.records {
-            encode_frame(&mut out, rec)?;
+            encode_frame(&mut out, rec, self.config.sector_size)?;
         }
         if need_crash_meta {
             let pay = match &self.crash_mask {
-                Some(m) => encode_mask(m)?,
+                Some(m) => encode_mask(m, self.config.sector_size)?,
                 None => Vec::new(),
             };
             write_raw_frame(
@@ -454,7 +454,7 @@ fn write_raw_frame(
     Ok(())
 }
 
-fn encode_frame(out: &mut Vec<u8>, rec: &OpRecord) -> Result<(), Error> {
+fn encode_frame(out: &mut Vec<u8>, rec: &OpRecord, sector_size: SectorSize) -> Result<(), Error> {
     let ok = rec.expected_ok;
     match &rec.kind {
         OpKind::CreateDir { path, all } => {
@@ -497,7 +497,7 @@ fn encode_frame(out: &mut Vec<u8>, rec: &OpRecord) -> Result<(), Error> {
             write_raw_frame(out, pack_tag(0x0E, ok), 0, 0, &pay)
         }
         OpKind::Crash { crash_seed, mask } => {
-            let pay = encode_mask(mask)?;
+            let pay = encode_mask(mask, sector_size)?;
             write_raw_frame(out, pack_tag(0x0F, ok), 0, *crash_seed, &pay)
         }
         OpKind::Link { src, dst } => {
@@ -635,7 +635,7 @@ fn decode_frame(
     Ok(OpRecord { kind, expected_ok })
 }
 
-fn encode_mask(mask: &TornSectorMask) -> Result<Vec<u8>, Error> {
+fn encode_mask(mask: &TornSectorMask, sector_size: SectorSize) -> Result<Vec<u8>, Error> {
     let bits = mask.bits();
     if bits.len() > MAX_TRACE_RECORDS as usize {
         return Err(Error::RecordLimitExceeded(
@@ -645,8 +645,26 @@ fn encode_mask(mask: &TornSectorMask) -> Result<Vec<u8>, Error> {
     let bit_len_u32 =
         u32::try_from(bits.len()).map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
     let byte_len = bits.len().div_ceil(8);
-    let partial_splits = mask.partial_splits();
-    let dir_prefixes = mask.dir_dentry_prefixes();
+    let sec_bytes = sector_size.bytes();
+    let partial_splits: Vec<(usize, u16)> = mask
+        .partial_splits()
+        .iter()
+        .filter_map(|(&slot, &split)| {
+            (bits.get(slot).copied().unwrap_or(false)
+                && split > 0
+                && usize::from(split) < sec_bytes)
+                .then_some((slot, split))
+        })
+        .collect();
+    let dir_prefixes: Vec<(u64, u32)> = mask
+        .dir_dentry_prefixes()
+        .iter()
+        .filter_map(|(&dir_ino, &prefix_len)| {
+            (dir_ino > 0 && prefix_len > 0)
+                .then(|| u32::try_from(prefix_len).ok().map(|p| (dir_ino, p)))
+                .flatten()
+        })
+        .collect();
     let has_ext = !partial_splits.is_empty() || !dir_prefixes.is_empty();
     let ext_bytes = if has_ext {
         4 + partial_splits.len() * 6 + 4 + dir_prefixes.len() * 12
@@ -656,7 +674,10 @@ fn encode_mask(mask: &TornSectorMask) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(10 + byte_len + ext_bytes);
     out.extend_from_slice(&bit_len_u32.to_le_bytes());
     let ext_bit = if has_ext { 0x02u8 } else { 0x00u8 };
-    match mask.corrupt_tail() {
+    let eff_tail = mask
+        .corrupt_tail()
+        .filter(|&(idx, xor)| xor != 0 && bits.get(idx).copied().unwrap_or(false));
+    match eff_tail {
         Some((idx, xor)) => {
             let idx_u32 = u32::try_from(idx).map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
             out.push(0x01 | ext_bit);
@@ -680,7 +701,7 @@ fn encode_mask(mask: &TornSectorMask) -> Result<Vec<u8>, Error> {
         let p_cnt = u32::try_from(partial_splits.len())
             .map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
         out.extend_from_slice(&p_cnt.to_le_bytes());
-        for (&slot, &split) in partial_splits {
+        for (slot, split) in partial_splits {
             let slot_u32 = u32::try_from(slot).map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
             out.extend_from_slice(&slot_u32.to_le_bytes());
             out.extend_from_slice(&split.to_le_bytes());
@@ -688,9 +709,7 @@ fn encode_mask(mask: &TornSectorMask) -> Result<Vec<u8>, Error> {
         let d_cnt =
             u32::try_from(dir_prefixes.len()).map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
         out.extend_from_slice(&d_cnt.to_le_bytes());
-        for (&dir_ino, &prefix_len) in dir_prefixes {
-            let pref_u32 =
-                u32::try_from(prefix_len).map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
+        for (dir_ino, pref_u32) in dir_prefixes {
             out.extend_from_slice(&dir_ino.to_le_bytes());
             out.extend_from_slice(&pref_u32.to_le_bytes());
         }

@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use faultvfs::{
@@ -295,4 +297,151 @@ fn sweep_power_cuts_parallel_matches_single_thread_and_edge_cases_including_f4()
         .sweep_power_cuts_parallel_with_config(&pre, 12, zero_chunk, |_, _| Ok(()))
         .expect("sweep_power_cuts_parallel_with_config with chunk_size=0 must not livelock");
     assert_eq!(zc_stats.cuts, 12);
+}
+
+fn is_faultvfs_helper_thread() -> bool {
+    std::thread::current()
+        .name()
+        .is_some_and(|n| n.starts_with("faultvfs-"))
+}
+
+fn extract_panic_msg(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        String::from("<non-string panic>")
+    }
+}
+
+#[test]
+fn helper_thread_panics_propagate_across_parallel_explore_stateful_and_sweep() {
+    let cfg = SimConfig {
+        sector_size: SectorSize::B512,
+        max_sectors: 64,
+        torn_policy: TornPolicy::AtomicSectorSubset,
+        require_parent_dir_sync: true,
+    };
+    let runner = SimRunner::new(cfg.clone());
+
+    let mut pre = SimFs::new(cfg, 777);
+    let root = pre.open_dir("/").unwrap();
+    let fd = pre.open("/p.bin", OpenOpts::read_write_create()).unwrap();
+    pre.pwrite(fd, 0, &[0x11; 512]).unwrap();
+    pre.sync_all(fd).unwrap();
+    pre.sync_dir(root).unwrap();
+    pre.pwrite(fd, 512, &[0x22; 512]).unwrap();
+
+    for workers in [2, 4, 8] {
+        // 1. explore_parallel with panicking check on helper thread.
+        {
+            let helper_hit = AtomicBool::new(false);
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                let _ = runner.explore_parallel(
+                    128,
+                    workers,
+                    |_, _| Ok(()),
+                    |_| {
+                        if is_faultvfs_helper_thread() {
+                            helper_hit.store(true, Ordering::Release);
+                            panic!("intentional helper panic: explore_parallel");
+                        }
+                        for _ in 0..500 {
+                            if helper_hit.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Ok(())
+                    },
+                );
+            }));
+            let payload = res.expect_err("helper panic in explore_parallel must propagate");
+            assert!(
+                extract_panic_msg(payload).contains("intentional helper panic: explore_parallel")
+            );
+        }
+
+        // 2. explore_parallel with panicking workload on helper thread.
+        {
+            let helper_hit = AtomicBool::new(false);
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                let _ = runner.explore_parallel(
+                    128,
+                    workers,
+                    |_, _| {
+                        if is_faultvfs_helper_thread() {
+                            helper_hit.store(true, Ordering::Release);
+                            panic!("intentional helper panic: workload");
+                        }
+                        for _ in 0..500 {
+                            if helper_hit.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                );
+            }));
+            let payload =
+                res.expect_err("helper workload panic in explore_parallel must propagate");
+            assert!(extract_panic_msg(payload).contains("intentional helper panic: workload"));
+        }
+
+        // 3. explore_stateful_parallel with panicking check on helper thread.
+        {
+            let helper_hit = AtomicBool::new(false);
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                let _ = runner.explore_stateful_parallel(
+                    128,
+                    workers,
+                    |_, seed| Ok(seed),
+                    |_, _| {
+                        if is_faultvfs_helper_thread() {
+                            helper_hit.store(true, Ordering::Release);
+                            panic!("intentional helper panic: explore_stateful_parallel");
+                        }
+                        for _ in 0..500 {
+                            if helper_hit.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Ok(())
+                    },
+                );
+            }));
+            let payload =
+                res.expect_err("helper panic in explore_stateful_parallel must propagate");
+            assert!(extract_panic_msg(payload)
+                .contains("intentional helper panic: explore_stateful_parallel"));
+        }
+
+        // 4. sweep_power_cuts_parallel with panicking check on helper thread.
+        {
+            let helper_hit = AtomicBool::new(false);
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                let _ = runner.sweep_power_cuts_parallel(&pre, 128, workers, |_, _| {
+                    if is_faultvfs_helper_thread() {
+                        helper_hit.store(true, Ordering::Release);
+                        panic!("intentional helper panic: sweep_power_cuts_parallel");
+                    }
+                    for _ in 0..500 {
+                        if helper_hit.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(())
+                });
+            }));
+            let payload =
+                res.expect_err("helper panic in sweep_power_cuts_parallel must propagate");
+            assert!(extract_panic_msg(payload)
+                .contains("intentional helper panic: sweep_power_cuts_parallel"));
+        }
+    }
 }

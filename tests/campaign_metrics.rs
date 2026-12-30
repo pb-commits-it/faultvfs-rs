@@ -1,4 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use faultvfs::{
     CampaignCollector, CrashCampaignSummary, CrashReceipt, OpenOpts, ParallelConfig, SectorSize,
@@ -318,4 +321,128 @@ fn campaign_and_sweep_summaries_are_worker_count_invariant_across_1_2_4() {
     assert!(z_res.is_ok());
     assert_eq!(z_sum.seeds_explored, 0);
     assert_eq!(z_sum.unique_crash_state_hashes, 0);
+}
+
+#[test]
+fn helper_thread_panics_propagate_across_campaign_and_sweep_with_summary() {
+    let cfg = SimConfig {
+        sector_size: SectorSize::B512,
+        max_sectors: 64,
+        torn_policy: TornPolicy::AtomicSectorSubset,
+        require_parent_dir_sync: true,
+    };
+    let runner = SimRunner::new(cfg.clone());
+
+    let mut pre = SimFs::new(cfg, 808);
+    let root = pre.open_dir("/").unwrap();
+    let fd = pre.open("/c.bin", OpenOpts::read_write_create()).unwrap();
+    pre.pwrite(fd, 0, &[0x33; 512]).unwrap();
+    pre.sync_all(fd).unwrap();
+    pre.sync_dir(root).unwrap();
+    pre.pwrite(fd, 512, &[0x44; 512]).unwrap();
+
+    let is_helper = || {
+        std::thread::current()
+            .name()
+            .is_some_and(|n| n.starts_with("faultvfs-"))
+    };
+
+    for workers in [2, 4, 8] {
+        let pcfg = ParallelConfig::default().with_workers(workers);
+
+        // 1. run_campaign_with_config helper panic must propagate.
+        {
+            let helper_hit = AtomicBool::new(false);
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                let _ = runner.run_campaign_with_config(
+                    128,
+                    pcfg,
+                    |_, _| Ok(()),
+                    |_| {
+                        if is_helper() {
+                            helper_hit.store(true, Ordering::Release);
+                            panic!("intentional helper panic: run_campaign");
+                        }
+                        for _ in 0..500 {
+                            if helper_hit.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Ok(())
+                    },
+                );
+            }));
+            let payload = res.expect_err("helper panic in run_campaign_with_config must propagate");
+            let msg = payload.downcast_ref::<&str>().copied().unwrap_or_default();
+            assert!(msg.contains("intentional helper panic: run_campaign"));
+        }
+
+        // 2. sweep_power_cuts_with_summary_config helper panic must propagate.
+        {
+            let helper_hit = AtomicBool::new(false);
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                let _ = runner.sweep_power_cuts_with_summary_config(&pre, 128, pcfg, |_, _| {
+                    if is_helper() {
+                        helper_hit.store(true, Ordering::Release);
+                        panic!("intentional helper panic: sweep_power_cuts_with_summary");
+                    }
+                    for _ in 0..500 {
+                        if helper_hit.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(())
+                });
+            }));
+            let payload = res
+                .expect_err("helper panic in sweep_power_cuts_with_summary_config must propagate");
+            let msg = payload.downcast_ref::<&str>().copied().unwrap_or_default();
+            assert!(msg.contains("intentional helper panic: sweep_power_cuts_with_summary"));
+        }
+    }
+
+    // 3. Also verify default run_campaign and sweep_power_cuts_with_summary entry points on multi-core hosts.
+    if std::thread::available_parallelism().map_or(1, usize::from) >= 2 {
+        let helper_hit = AtomicBool::new(false);
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let _ = runner.run_campaign(
+                256,
+                |_, _| Ok(()),
+                |_| {
+                    if is_helper() {
+                        helper_hit.store(true, Ordering::Release);
+                        panic!("intentional helper panic: default run_campaign");
+                    }
+                    for _ in 0..500 {
+                        if helper_hit.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(())
+                },
+            );
+        }));
+        assert!(res.is_err());
+
+        let helper_hit2 = AtomicBool::new(false);
+        let res2 = catch_unwind(AssertUnwindSafe(|| {
+            let _ = runner.sweep_power_cuts_with_summary(&pre, 256, |_, _| {
+                if is_helper() {
+                    helper_hit2.store(true, Ordering::Release);
+                    panic!("intentional helper panic: default sweep_power_cuts_with_summary");
+                }
+                for _ in 0..500 {
+                    if helper_hit2.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            });
+        }));
+        assert!(res2.is_err());
+    }
 }

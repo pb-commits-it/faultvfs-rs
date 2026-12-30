@@ -423,9 +423,7 @@ impl SimRunner {
                     }
                 }
                 *main_slot = run_worker();
-                for h in handles {
-                    let _ = h.join();
-                }
+                join_scoped_handles(handles);
             });
         }
 
@@ -554,9 +552,7 @@ impl SimRunner {
                     }
                 }
                 *main_slot = run_worker();
-                for h in handles {
-                    let _ = h.join();
-                }
+                join_scoped_handles(handles);
             });
         }
 
@@ -737,9 +733,7 @@ impl SimRunner {
                     }
                 }
                 *main_slot = run_worker();
-                for h in handles {
-                    let _ = h.join();
-                }
+                join_scoped_handles(handles);
             });
         }
 
@@ -924,9 +918,7 @@ impl SimRunner {
                     }
                 }
                 *main_slot = run_worker();
-                for h in handles {
-                    let _ = h.join();
-                }
+                join_scoped_handles(handles);
             });
         }
 
@@ -974,6 +966,21 @@ impl SimRunner {
 
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         (res, collector.finish(elapsed_ns, effective_workers))
+    }
+}
+
+/// Joins every spawned scoped worker thread and re-raises the first panic payload, if any.
+fn join_scoped_handles(handles: Vec<std::thread::ScopedJoinHandle<'_, ()>>) {
+    let mut first_panic: Option<Box<dyn std::any::Any + Send>> = None;
+    for h in handles {
+        if let Err(payload) = h.join() {
+            if first_panic.is_none() {
+                first_panic = Some(payload);
+            }
+        }
+    }
+    if let Some(payload) = first_panic {
+        std::panic::resume_unwind(payload);
     }
 }
 

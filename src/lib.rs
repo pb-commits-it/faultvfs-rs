@@ -1609,73 +1609,64 @@ impl SimFs {
 
     /// Computes a deterministic canonical 64-bit digest of the entire live filesystem tree.
     ///
-    /// Traverses from `/` in sorted canonical path order, assigning a deterministic canonical inode
-    /// ordinal (`0, 1, 2, ...`) on first encounter so hashes are independent of raw `InodeId` values,
-    /// consistent pre/post crash for identical trees, and collision-free across hard-link topologies.
+    /// Traverses iteratively from `/` in sorted canonical path order using an explicit heap stack
+    /// (`O(1)` call stack, `O(N)` time with zero path-prefix reallocations), mixing each node's
+    /// `(parent_ordinal, entry_name)` alongside canonical inode ordinals (`0, 1, 2, ...`) so hashes
+    /// are immune to deep-directory stack overflow, independent of raw `InodeId` values, consistent
+    /// pre/post crash for identical trees, and collision-free across hard-link topologies.
     pub fn state_hash(&self) -> u64 {
         let mut h = mix_u64(0x6A09_E667_F3BC_C908, self.cfg.sector_size.bytes() as u64);
         let mut ordinals: BTreeMap<InodeId, u64> = BTreeMap::new();
         let mut next_ord = 0u64;
-        self.hash_node("/", ROOT_INODE, &mut ordinals, &mut next_ord, &mut h);
-        h
-    }
+        let mut stack: Vec<(u64, &str, InodeId)> = vec![(u64::MAX, "/", ROOT_INODE)];
 
-    fn hash_node(
-        &self,
-        path: &str,
-        id: InodeId,
-        ordinals: &mut BTreeMap<InodeId, u64>,
-        next_ord: &mut u64,
-        h: &mut u64,
-    ) {
-        let Some(ino) = self.table.inodes.get(&id) else {
-            return;
-        };
-        let first_visit = !ordinals.contains_key(&id);
-        let ord = *ordinals.entry(id).or_insert_with(|| {
-            let assigned = *next_ord;
-            *next_ord = next_ord.wrapping_add(1);
-            assigned
-        });
-        let kind_tag: u64 = match &ino.kind {
-            InodeKind::Dir(_) => 1,
-            InodeKind::File(_) => 2,
-        };
-        *h = mix_bytes(*h, path.as_bytes());
-        *h = mix_u64(*h, kind_tag);
-        *h = mix_u64(*h, ord);
-        *h = mix_u64(*h, u64::from(ino.nlink));
+        while let Some((parent_ord, name, id)) = stack.pop() {
+            let Some(ino) = self.table.inodes.get(&id) else {
+                continue;
+            };
+            let first_visit = !ordinals.contains_key(&id);
+            let ord = *ordinals.entry(id).or_insert_with(|| {
+                let assigned = next_ord;
+                next_ord = next_ord.wrapping_add(1);
+                assigned
+            });
+            let kind_tag: u64 = match &ino.kind {
+                InodeKind::Dir(_) => 1,
+                InodeKind::File(_) => 2,
+            };
+            h = mix_u64(h, parent_ord);
+            h = mix_bytes(h, name.as_bytes());
+            h = mix_u64(h, kind_tag);
+            h = mix_u64(h, ord);
+            h = mix_u64(h, u64::from(ino.nlink));
 
-        match &ino.kind {
-            InodeKind::Dir(d) => {
-                *h = mix_u64(*h, d.live_entries.len() as u64);
-                for (name, &child_id) in &d.live_entries {
-                    let child_path = if path == "/" {
-                        format!("/{name}")
-                    } else {
-                        format!("{path}/{name}")
-                    };
-                    self.hash_node(&child_path, child_id, ordinals, next_ord, h);
-                }
-            }
-            InodeKind::File(f) => {
-                if first_visit {
-                    *h = mix_u64(*h, f.live_size);
-                    let mut ext_count = 0u64;
-                    for (s, e) in f.live_prealloc_extents.iter() {
-                        *h = mix_u64(*h, s);
-                        *h = mix_u64(*h, e);
-                        ext_count += 1;
+            match &ino.kind {
+                InodeKind::Dir(d) => {
+                    h = mix_u64(h, d.live_entries.len() as u64);
+                    for (child_name, &child_id) in d.live_entries.iter().rev() {
+                        stack.push((ord, child_name.as_str(), child_id));
                     }
-                    *h = mix_u64(*h, ext_count);
-                    *h = mix_u64(*h, f.live_sectors.len() as u64);
-                    for (&sec_idx, sec_bytes) in &f.live_sectors {
-                        *h = mix_u64(*h, sec_idx);
-                        *h = mix_bytes(*h, sec_bytes);
+                }
+                InodeKind::File(f) => {
+                    if first_visit {
+                        h = mix_u64(h, f.live_size);
+                        let mut ext_count = 0u64;
+                        for (s, e) in f.live_prealloc_extents.iter() {
+                            h = mix_u64(h, s);
+                            h = mix_u64(h, e);
+                            ext_count += 1;
+                        }
+                        h = mix_u64(h, ext_count);
+                        h = mix_u64(h, f.live_sectors.len() as u64);
+                        for (&sec_idx, sec_bytes) in &f.live_sectors {
+                            h = mix_u64(h, sec_idx);
+                            h = mix_bytes(h, sec_bytes);
+                        }
                     }
                 }
             }
         }
+        h
     }
 }
 
@@ -1712,5 +1703,54 @@ trait CopyOpenFile {
 impl CopyOpenFile for Option<&OpenFile> {
     fn copied_like(&self) -> Option<OpenFile> {
         self.cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_deep_dir_fs(depth: usize) -> SimFs {
+        let mut fs = SimFs::new(SimConfig::default(), 1);
+        let now = fs.clock().now_ns();
+        let mut parent_id = ROOT_INODE;
+        for _ in 0..depth {
+            let child_id = fs.table.alloc_inode(InodeKind::Dir(DirInode::new(now)));
+            if let Some(parent) = fs.table.inodes.get_mut(&parent_id) {
+                parent.nlink = parent.nlink.saturating_add(1);
+                if let InodeKind::Dir(d) = &mut parent.kind {
+                    d.live_entries.insert(String::from("d"), child_id);
+                    d.committed_entries.insert(String::from("d"), child_id);
+                }
+            }
+            parent_id = child_id;
+        }
+        fs
+    }
+
+    #[test]
+    fn state_hash_handles_50k_deep_directory_tree_iteratively_without_stack_overflow() {
+        let fs1 = build_deep_dir_fs(50_000);
+        let fs2 = build_deep_dir_fs(50_000);
+        let h1 = fs1.state_hash();
+        let h2 = fs2.state_hash();
+        assert_eq!(h1, h2);
+        assert_ne!(h1, SimFs::new(SimConfig::default(), 1).state_hash());
+        assert_ne!(h1, build_deep_dir_fs(49_999).state_hash());
+
+        // Distinct directory placements (/a/x vs /b/x) produce distinct state_hash values.
+        let mut fa = SimFs::new(SimConfig::default(), 1);
+        fa.create_dir("/a").unwrap();
+        fa.create_dir("/b").unwrap();
+        let fd_a = fa.open("/a/x", OpenOpts::read_write_create()).unwrap();
+        fa.pwrite(fd_a, 0, b"payload").unwrap();
+
+        let mut fb = SimFs::new(SimConfig::default(), 1);
+        fb.create_dir("/a").unwrap();
+        fb.create_dir("/b").unwrap();
+        let fd_b = fb.open("/b/x", OpenOpts::read_write_create()).unwrap();
+        fb.pwrite(fd_b, 0, b"payload").unwrap();
+
+        assert_ne!(fa.state_hash(), fb.state_hash());
     }
 }
