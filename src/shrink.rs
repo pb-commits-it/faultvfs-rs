@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use crate::geometry::{TornPolicy, TornSectorMask};
+use crate::storage::DentryOriginKey;
 use crate::trace::{Error, OpKind, OpRecord, OpTrace};
 use crate::{DirId, FileId, SimConfig, SimFs};
 
@@ -155,9 +156,9 @@ impl SimRunner {
         C: FnMut(&SimFs, u64) -> Result<(), String>,
     {
         let mut stats = SweepStats::default();
-        let kinds = pre_crash_fs.surviving_dirty_op_kinds_for_sweep();
+        let plan = pre_crash_fs.build_pre_crash_plan();
         for seed in 0..cuts {
-            let (crashed, receipt) = pre_crash_fs.crash_fork_readonly(seed, &kinds);
+            let (crashed, receipt) = pre_crash_fs.crash_fork_readonly(seed, &plan);
             stats.cuts += 1;
             stats.total_landed_sector_ops += receipt.landed_sector_ops as u64;
             stats.total_reverted_dentries += receipt.reverted_dentries as u64;
@@ -192,6 +193,15 @@ where
     }
     Ok(shrink_failing_trace(trace, check))
 }
+
+#[derive(Clone, Copy, Debug, Default)]
+struct OriginOutcome {
+    landed: bool,
+    corrupt_xor: Option<u8>,
+    partial_split: Option<u16>,
+}
+
+type OriginMaskMap = BTreeMap<(usize, u32), OriginOutcome>;
 
 /// Minimizes a failing [`OpTrace`] via Zeller's `ddmin` across both operations and crash-mask bits.
 pub fn shrink_failing_trace<F>(trace: &OpTrace, mut check: F) -> MinimizedFailure
@@ -228,17 +238,34 @@ where
     let original_landed_bits = orig_receipt.mask.landed_count();
     let orig_all_dirty = orig_pre.all_dirty_origins();
     let orig_origins = orig_pre.surviving_dirty_origins();
-    let mut origin_map: BTreeMap<(usize, u32), (bool, Option<u8>)> = BTreeMap::new();
+    let mut origin_map: OriginMaskMap = BTreeMap::new();
     for key in &orig_all_dirty {
-        origin_map.insert(*key, (false, None));
+        origin_map.insert(*key, OriginOutcome::default());
     }
     for (slot, (key, _)) in orig_origins.iter().enumerate() {
         let landed = orig_receipt.mask.is_landed(slot);
-        let xor = orig_receipt
+        let corrupt_xor = orig_receipt
             .mask
             .corrupt_tail()
             .and_then(|(ti, x)| (ti == slot).then_some(x));
-        origin_map.insert(*key, (landed, xor));
+        let partial_split = orig_receipt.mask.partial_split(slot);
+        origin_map.insert(
+            *key,
+            OriginOutcome {
+                landed,
+                corrupt_xor,
+                partial_split,
+            },
+        );
+    }
+    let mut dentry_origin_map: BTreeMap<DentryOriginKey, bool> = BTreeMap::new();
+    if trace.config.torn_policy == TornPolicy::PartialSectorReorder {
+        for (dir_ino, keys) in orig_pre.surviving_dentry_origins() {
+            let k_dir = orig_receipt.mask.dir_dentry_prefix(dir_ino).min(keys.len());
+            for (idx, key) in keys.into_iter().enumerate() {
+                dentry_origin_map.insert(key, idx < k_dir);
+            }
+        }
     }
 
     let crash_seed = trace.crash_seed;
@@ -283,7 +310,18 @@ where
             }
         }
         let cand_origins = pre_fs.surviving_dirty_origins();
-        let proj_mask = project_mask(&cand_origins, &origin_map, trace.config.torn_policy);
+        let cand_dentries = if trace.config.torn_policy == TornPolicy::PartialSectorReorder {
+            pre_fs.surviving_dentry_origins()
+        } else {
+            Vec::new()
+        };
+        let proj_mask = project_mask(
+            &cand_origins,
+            &origin_map,
+            &cand_dentries,
+            &dentry_origin_map,
+            trace.config.torn_policy,
+        );
         let (post_fs, _) = pre_fs.crash_fork_with_mask(crash_seed, proj_mask.clone());
         evaluations += 1;
         if let Err(msg) = check(&post_fs) {
@@ -388,6 +426,77 @@ where
                 }
             }
         }
+        TornPolicy::PartialSectorReorder => {
+            // 2a. Minimize landed dirty-op bits while preserving partial_splits for kept bits & dir prefixes.
+            let set_indices = verified_mask.set_bit_indices();
+            let _ = ddmin(set_indices, |kept_indices| {
+                let mut bits = vec![false; total_dirty];
+                let mut kept_splits = BTreeMap::new();
+                for &idx in kept_indices {
+                    if idx < total_dirty {
+                        bits[idx] = true;
+                        if let Some(sp) = verified_mask.partial_split(idx) {
+                            kept_splits.insert(idx, sp);
+                        }
+                    }
+                }
+                let cand_mask = TornSectorMask::new(bits, None)
+                    .with_partial_splits(kept_splits)
+                    .with_dir_dentry_prefixes(verified_mask.dir_dentry_prefixes().clone());
+                let (post_fs, _) = min_pre.crash_fork_with_mask(crash_seed, cand_mask.clone());
+                evaluations += 1;
+                if let Err(msg) = check(&post_fs) {
+                    verified_mask = cand_mask;
+                    verified_msg = msg;
+                    Some(kept_indices.to_vec())
+                } else {
+                    None
+                }
+            });
+
+            // 2b. Minimize partial_splits (remove sub-sector splits that are not needed to reproduce).
+            let split_keys: Vec<usize> = verified_mask.partial_splits().keys().copied().collect();
+            for slot in split_keys {
+                let mut reduced_splits = verified_mask.partial_splits().clone();
+                reduced_splits.remove(&slot);
+                let cand_mask = TornSectorMask::new(verified_mask.bits().to_vec(), None)
+                    .with_partial_splits(reduced_splits)
+                    .with_dir_dentry_prefixes(verified_mask.dir_dentry_prefixes().clone());
+                let (post_fs, _) = min_pre.crash_fork_with_mask(crash_seed, cand_mask.clone());
+                evaluations += 1;
+                if let Err(msg) = check(&post_fs) {
+                    verified_mask = cand_mask;
+                    verified_msg = msg;
+                }
+            }
+
+            // 2c. Minimize dir_dentry_prefixes (shrink each directory's prefix_len toward 0).
+            let dir_keys: Vec<(u64, usize)> = verified_mask
+                .dir_dentry_prefixes()
+                .iter()
+                .map(|(&ino, &k)| (ino, k))
+                .collect();
+            for (dir_ino, cur_k) in dir_keys {
+                for cand_k in 0..cur_k {
+                    let mut reduced_dirs = verified_mask.dir_dentry_prefixes().clone();
+                    if cand_k == 0 {
+                        reduced_dirs.remove(&dir_ino);
+                    } else {
+                        reduced_dirs.insert(dir_ino, cand_k);
+                    }
+                    let cand_mask = TornSectorMask::new(verified_mask.bits().to_vec(), None)
+                        .with_partial_splits(verified_mask.partial_splits().clone())
+                        .with_dir_dentry_prefixes(reduced_dirs);
+                    let (post_fs, _) = min_pre.crash_fork_with_mask(crash_seed, cand_mask.clone());
+                    evaluations += 1;
+                    if let Err(msg) = check(&post_fs) {
+                        verified_mask = cand_mask;
+                        verified_msg = msg;
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     // Final end-to-end verification before returning.
@@ -418,18 +527,26 @@ where
 
 fn project_mask(
     cand_origins: &[((usize, u32), bool)],
-    origin_map: &BTreeMap<(usize, u32), (bool, Option<u8>)>,
+    origin_map: &OriginMaskMap,
+    cand_dentries: &[(u64, Vec<DentryOriginKey>)],
+    dentry_origin_map: &BTreeMap<DentryOriginKey, bool>,
     policy: TornPolicy,
 ) -> TornSectorMask {
     let total = cand_origins.len();
     let mut bits = vec![false; total];
     let mut tail: Option<(usize, u8)> = None;
+    let mut splits: BTreeMap<usize, u16> = BTreeMap::new();
     for (i, (key, is_write)) in cand_origins.iter().enumerate() {
-        if let Some(&(landed, xor_opt)) = origin_map.get(key) {
-            bits[i] = landed;
+        if let Some(&outcome) = origin_map.get(key) {
+            bits[i] = outcome.landed;
             if *is_write {
-                if let Some(xor) = xor_opt {
+                if let Some(xor) = outcome.corrupt_xor {
                     tail = Some((i, xor));
+                }
+                if outcome.landed {
+                    if let Some(sp) = outcome.partial_split {
+                        splits.insert(i, sp);
+                    }
                 }
             }
         } else {
@@ -464,6 +581,21 @@ fn project_mask(
                 TornSectorMask::new(vec![false; total], None)
             }
         }
+        TornPolicy::PartialSectorReorder => {
+            let mut dir_prefixes = BTreeMap::new();
+            for (dir_ino, keys) in cand_dentries {
+                let prefix_len = keys
+                    .iter()
+                    .take_while(|k| dentry_origin_map.get(*k).copied().unwrap_or(false))
+                    .count();
+                if prefix_len > 0 {
+                    dir_prefixes.insert(*dir_ino, prefix_len);
+                }
+            }
+            TornSectorMask::new(bits, None)
+                .with_partial_splits(splits)
+                .with_dir_dentry_prefixes(dir_prefixes)
+        }
     }
 }
 
@@ -484,6 +616,8 @@ fn realize_valid_indexed_ops(
         match &rec.kind {
             OpKind::Pwrite { fd, .. }
             | OpKind::SetLen { fd, .. }
+            | OpKind::Ftruncate { fd, .. }
+            | OpKind::Fallocate { fd, .. }
             | OpKind::SyncData { fd }
             | OpKind::SyncAll { fd }
             | OpKind::Close { fd }
@@ -496,11 +630,14 @@ fn realize_valid_indexed_ops(
             }
             _ => {}
         }
-        // Snapshot pre-step SimFs if op is multi-step (`CreateDir { all: true }`) or expected_ok == false,
-        // so any mismatched outcome rolls back cleanly with zero residual mutation.
+        // Snapshot pre-step SimFs if op is multi-step (`CreateDir { all: true }`, `Pwrite`, `Ftruncate`,
+        // `Fallocate`) or expected_ok == false, so any mismatched outcome rolls back cleanly.
         let backup = if matches!(
             rec.kind,
-            OpKind::CreateDir { all: true, .. } | OpKind::Pwrite { .. }
+            OpKind::CreateDir { all: true, .. }
+                | OpKind::Pwrite { .. }
+                | OpKind::Ftruncate { .. }
+                | OpKind::Fallocate { .. }
         ) || !rec.expected_ok
         {
             Some((fs.clone(), open_files.clone(), open_dirs.clone()))
@@ -584,6 +721,21 @@ fn canonicalize_handles(ops: &[OpRecord]) -> Vec<OpRecord> {
             OpKind::SetLen { fd, size } => OpKind::SetLen {
                 fd: file_map.get(fd).copied().unwrap_or(*fd),
                 size: *size,
+            },
+            OpKind::Ftruncate { fd, size } => OpKind::Ftruncate {
+                fd: file_map.get(fd).copied().unwrap_or(*fd),
+                size: *size,
+            },
+            OpKind::Fallocate {
+                fd,
+                mode,
+                offset,
+                len,
+            } => OpKind::Fallocate {
+                fd: file_map.get(fd).copied().unwrap_or(*fd),
+                mode: *mode,
+                offset: *offset,
+                len: *len,
             },
             OpKind::SyncData { fd } => OpKind::SyncData {
                 fd: file_map.get(fd).copied().unwrap_or(*fd),

@@ -20,10 +20,23 @@ pub use crate::shrink::{
     shrink_failing_trace, try_shrink_failing_trace, ExplorationFailure, MinimizedFailure,
     SimRunner, SweepStats,
 };
-use crate::storage::{DirInode, FileInode, InodeId, InodeKind, InodeTable, ROOT_INODE};
+use crate::storage::{
+    DentryOriginKey, DirInode, DirtyDentryOp, FileInode, InodeId, InodeKind, InodeTable,
+    PreCrashPlan, ROOT_INODE,
+};
 pub use crate::trace::{
     crc32c, crc32c_append, Error, OpKind, OpRecord, OpTrace, MAX_TRACE_RECORDS,
 };
+
+/// Preallocation mode for [`SimFs::fallocate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum FallocateMode {
+    /// Preallocates extent space and extends logical file size to `offset + len` if larger.
+    Allocate,
+    /// Preallocates extent space without modifying logical file size (`FALLOC_FL_KEEP_SIZE`).
+    KeepSize,
+}
 
 /// Summary receipt returned by [`SimFs::crash_fork`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,7 +279,8 @@ impl SimFs {
     pub(crate) fn new_untraced(cfg: SimConfig, seed: u64) -> Self {
         let clock = SimClock::new_traced(1_000_000_000);
         let now = clock.now_ns();
-        let table = InodeTable::new(cfg.sector_size, cfg.max_sectors, now);
+        let retain_pending = matches!(cfg.torn_policy, TornPolicy::PartialSectorReorder);
+        let table = InodeTable::new(cfg.sector_size, cfg.max_sectors, retain_pending, now);
         Self {
             cfg,
             root_seed: seed,
@@ -344,16 +358,46 @@ impl SimFs {
         self.records.push(rec);
     }
 
-    pub(crate) fn surviving_dirty_op_kinds_for_sweep(&self) -> Vec<bool> {
-        self.table.surviving_dirty_op_kinds()
+    pub(crate) fn build_pre_crash_plan(&self) -> PreCrashPlan {
+        self.table.build_pre_crash_plan(self.cfg.torn_policy)
     }
 
     pub(crate) fn surviving_dirty_origins(&self) -> Vec<((usize, u32), bool)> {
-        self.table.surviving_dirty_origins()
+        self.table
+            .surviving_dirty_origins_for_policy(self.cfg.torn_policy)
+    }
+
+    pub(crate) fn surviving_dentry_origins(&self) -> Vec<(u64, Vec<DentryOriginKey>)> {
+        self.table.surviving_dentry_origins()
     }
 
     pub(crate) fn all_dirty_origins(&self) -> BTreeSet<(usize, u32)> {
         self.table.all_dirty_origins()
+    }
+
+    fn check_write_eio(&self, canon_path: Option<&str>, range: (u64, u64)) -> io::Result<()> {
+        let Some(cp) = canon_path else {
+            return Ok(());
+        };
+        if range.0 >= range.1 {
+            return Ok(());
+        }
+        for rule in self.schedule.rules() {
+            if let FaultRule::Eio {
+                path,
+                byte_range,
+                sync_only: false,
+            } = rule
+            {
+                if normalize_rule_path(path) == cp
+                    && range.0 < byte_range.1
+                    && byte_range.0 < range.1
+                {
+                    return Err(io::Error::other("scheduled EIO on write"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Creates a single directory at `path`.
@@ -371,6 +415,10 @@ impl SimFs {
     }
 
     fn do_create_dir(&mut self, path: &str) -> io::Result<()> {
+        self.do_create_dir_sub(path, 0)
+    }
+
+    fn do_create_dir_sub(&mut self, path: &str, sub_idx: u32) -> io::Result<()> {
         let segs = canonicalize_path(path)?;
         let (parent_segs, leaf) = split_parent(&segs)?;
         let parent_id = self.table.resolve(parent_segs)?;
@@ -383,6 +431,7 @@ impl SimFs {
         if exists {
             return Err(io::Error::new(ErrorKind::AlreadyExists, "already exists"));
         }
+        let origin = self.active_op_idx();
         let now = self.clock.tick_internal_ns(1);
         let new_id = self.table.alloc_inode(InodeKind::Dir(DirInode::new(now)));
         let req_sync = self.cfg.require_parent_dir_sync;
@@ -390,7 +439,15 @@ impl SimFs {
             parent.nlink = parent.nlink.saturating_add(1);
             if let InodeKind::Dir(d) = &mut parent.kind {
                 d.live_entries.insert(leaf.to_owned(), new_id);
-                d.record_dentry_mutation(req_sync);
+                d.record_dentry_op(
+                    req_sync,
+                    DirtyDentryOp::CreateEntry {
+                        origin_op: origin,
+                        sub_idx,
+                        name: leaf.to_owned(),
+                        target: new_id,
+                    },
+                );
                 d.mtime_ns = now;
             }
         }
@@ -414,12 +471,12 @@ impl SimFs {
     fn do_create_dir_all(&mut self, path: &str) -> io::Result<()> {
         let segs = canonicalize_path(path)?;
         let mut cur = String::from("/");
-        for seg in segs {
+        for (idx, seg) in segs.into_iter().enumerate() {
             if cur.len() > 1 {
                 cur.push('/');
             }
             cur.push_str(&seg);
-            match self.do_create_dir(&cur) {
+            match self.do_create_dir_sub(&cur, idx as u32) {
                 Ok(()) => {}
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                     let id = self.table.resolve(&canonicalize_path(&cur)?)?;
@@ -505,7 +562,15 @@ impl SimFs {
                 if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&parent_id).unwrap().kind
                 {
                     d.live_entries.insert(leaf.to_owned(), new_id);
-                    d.record_dentry_mutation(req_sync);
+                    d.record_dentry_op(
+                        req_sync,
+                        DirtyDentryOp::CreateEntry {
+                            origin_op: origin,
+                            sub_idx: 0,
+                            name: leaf.to_owned(),
+                            target: new_id,
+                        },
+                    );
                     d.mtime_ns = now;
                 }
                 new_id
@@ -684,14 +749,18 @@ impl SimFs {
                     let needed = self
                         .table
                         .newly_needed_sectors(of.inode, eff_offset, prefix)?;
-                    if self.table.allocated_sectors().saturating_add(needed) > self.cfg.max_sectors
+                    if self.table.allocated_sectors().saturating_add(needed)
+                        > u64::from(self.cfg.max_sectors)
                     {
                         return Err(io::Error::new(
                             ErrorKind::StorageFull,
                             "max_sectors capacity exceeded",
                         ));
                     }
-                    self.schedule.check_sector_growth(needed)?;
+                    let needed_u32 = u32::try_from(needed).map_err(|_| {
+                        io::Error::new(ErrorKind::StorageFull, "max_sectors capacity exceeded")
+                    })?;
+                    self.schedule.check_sector_growth(needed_u32)?;
                     let now = self.clock.tick_internal_ns(1);
                     self.table
                         .write_file_at(of.inode, eff_offset, &data[..prefix], now, origin)?;
@@ -703,19 +772,21 @@ impl SimFs {
         let needed = self
             .table
             .newly_needed_sectors(of.inode, eff_offset, data.len())?;
-        if self.table.allocated_sectors().saturating_add(needed) > self.cfg.max_sectors {
+        if self.table.allocated_sectors().saturating_add(needed) > u64::from(self.cfg.max_sectors) {
             return Err(io::Error::new(
                 ErrorKind::StorageFull,
                 "max_sectors capacity exceeded",
             ));
         }
-        self.schedule.check_sector_growth(needed)?;
+        let needed_u32 = u32::try_from(needed)
+            .map_err(|_| io::Error::new(ErrorKind::StorageFull, "max_sectors capacity exceeded"))?;
+        self.schedule.check_sector_growth(needed_u32)?;
         let now = self.clock.tick_internal_ns(1);
         self.table
             .write_file_at(of.inode, eff_offset, data, now, origin)
     }
 
-    /// Truncates or zero-extends `fd` to `size` bytes.
+    /// Truncates or zero-extends `fd` to `size` bytes (single metadata-size dirty op).
     pub fn set_len(&mut self, fd: FileId, size: u64) -> io::Result<()> {
         self.flush_external_clock_ops();
         let res = self.do_set_len(fd, size);
@@ -741,6 +812,187 @@ impl SimFs {
         let origin = self.active_op_idx();
         let now = self.clock.tick_internal_ns(1);
         self.table.set_file_len(of.inode, size, now, origin, 0)
+    }
+
+    /// Non-atomic POSIX `ftruncate` modeling intermediate sector-aligned size steps and tail zeroing (`<= 3` dirty ops).
+    pub fn ftruncate(&mut self, fd: FileId, size: u64) -> io::Result<()> {
+        self.flush_external_clock_ops();
+        let res = self.do_ftruncate(fd, size);
+        self.records.push(OpRecord {
+            kind: OpKind::Ftruncate { fd, size },
+            expected_ok: res.is_ok(),
+        });
+        res
+    }
+
+    fn do_ftruncate(&mut self, fd: FileId, size: u64) -> io::Result<()> {
+        let of = self
+            .files
+            .get(&fd)
+            .copied_like()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "bad FileId"))?;
+        if !of.opts.write {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "fd not open for writing",
+            ));
+        }
+        let old_size = match self.table.inodes.get(&of.inode).map(|i| &i.kind) {
+            Some(InodeKind::File(f)) => f.live_size,
+            Some(InodeKind::Dir(_)) => {
+                return Err(io::Error::new(ErrorKind::IsADirectory, "is a directory"));
+            }
+            None => return Err(io::Error::new(ErrorKind::NotFound, "missing inode")),
+        };
+        if size != old_size {
+            self.check_write_eio(
+                of.canon_path.as_deref(),
+                (old_size.min(size), old_size.max(size)),
+            )?;
+        }
+        let origin = self.active_op_idx();
+        let now = self.clock.tick_internal_ns(1);
+        self.table.ftruncate_file(of.inode, size, now, origin)
+    }
+
+    /// Extent-based POSIX `fallocate` (`Allocate` or `KeepSize`) in O(1) dirty ops and O(1) memory.
+    pub fn fallocate(
+        &mut self,
+        fd: FileId,
+        mode: FallocateMode,
+        offset: u64,
+        len: u64,
+    ) -> io::Result<()> {
+        self.flush_external_clock_ops();
+        let res = self.do_fallocate(fd, mode, offset, len);
+        self.records.push(OpRecord {
+            kind: OpKind::Fallocate {
+                fd,
+                mode,
+                offset,
+                len,
+            },
+            expected_ok: res.is_ok(),
+        });
+        res
+    }
+
+    fn do_fallocate(
+        &mut self,
+        fd: FileId,
+        mode: FallocateMode,
+        offset: u64,
+        len: u64,
+    ) -> io::Result<()> {
+        let of = self
+            .files
+            .get(&fd)
+            .copied_like()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "bad FileId"))?;
+        if !of.opts.write {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "fd not open for writing",
+            ));
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "fallocate range overflow"))?;
+        if len == 0 {
+            return Ok(());
+        }
+        self.check_write_eio(of.canon_path.as_deref(), (offset, end))?;
+
+        let sec_bytes = self.cfg.sector_size.bytes() as u64;
+        let first_sec = offset / sec_bytes;
+        let last_sec = (end - 1) / sec_bytes;
+        let end_sec = last_sec + 1;
+        if end_sec - first_sec > u64::from(self.cfg.max_sectors) {
+            return Err(io::Error::new(
+                ErrorKind::StorageFull,
+                "max_sectors capacity exceeded",
+            ));
+        }
+        let needed = self
+            .table
+            .newly_needed_for_extent(of.inode, first_sec, end_sec)?;
+        if self.table.allocated_sectors().saturating_add(needed) > u64::from(self.cfg.max_sectors) {
+            return Err(io::Error::new(
+                ErrorKind::StorageFull,
+                "max_sectors capacity exceeded",
+            ));
+        }
+        let needed_u32 = u32::try_from(needed)
+            .map_err(|_| io::Error::new(ErrorKind::StorageFull, "max_sectors capacity exceeded"))?;
+        self.schedule.check_sector_growth(needed_u32)?;
+        let origin = self.active_op_idx();
+        let now = self.clock.tick_internal_ns(1);
+        self.table
+            .fallocate_file(of.inode, mode, first_sec, end_sec, end, now, origin)
+    }
+
+    /// Creates a hard link at `new_link` referring to existing regular file `existing`.
+    pub fn link(&mut self, existing: &str, new_link: &str) -> io::Result<()> {
+        self.flush_external_clock_ops();
+        let res = self.do_link(existing, new_link);
+        self.records.push(OpRecord {
+            kind: OpKind::Link {
+                src: existing.to_owned(),
+                dst: new_link.to_owned(),
+            },
+            expected_ok: res.is_ok(),
+        });
+        res
+    }
+
+    fn do_link(&mut self, existing: &str, new_link: &str) -> io::Result<()> {
+        let src_segs = canonicalize_path(existing)?;
+        let dst_segs = canonicalize_path(new_link)?;
+        let src_id = if src_segs.is_empty() {
+            ROOT_INODE
+        } else {
+            self.table.resolve(&src_segs)?
+        };
+        if matches!(self.table.inodes[&src_id].kind, InodeKind::Dir(_)) {
+            return Err(io::Error::new(
+                ErrorKind::IsADirectory,
+                "cannot hard-link directory",
+            ));
+        }
+        let (dst_p_segs, dst_leaf) = split_parent(&dst_segs)?;
+        let dst_parent = self.table.resolve(dst_p_segs)?;
+        let exists = match &self.table.inodes[&dst_parent].kind {
+            InodeKind::Dir(d) => d.live_entries.contains_key(dst_leaf),
+            InodeKind::File(_) => {
+                return Err(io::Error::new(ErrorKind::NotADirectory, "not a directory"));
+            }
+        };
+        if exists {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "link target exists",
+            ));
+        }
+        let origin = self.active_op_idx();
+        let now = self.clock.tick_internal_ns(1);
+        let req_sync = self.cfg.require_parent_dir_sync;
+        if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&dst_parent).unwrap().kind {
+            d.live_entries.insert(dst_leaf.to_owned(), src_id);
+            d.record_dentry_op(
+                req_sync,
+                DirtyDentryOp::CreateEntry {
+                    origin_op: origin,
+                    sub_idx: 0,
+                    name: dst_leaf.to_owned(),
+                    target: src_id,
+                },
+            );
+            d.mtime_ns = now;
+        }
+        if let Some(ino) = self.table.inodes.get_mut(&src_id) {
+            ino.nlink = ino.nlink.saturating_add(1);
+        }
+        Ok(())
     }
 
     /// Flushes dirty file blocks while intentionally gating extended inode size metadata until `sync_all`.
@@ -822,6 +1074,12 @@ impl SimFs {
     }
 
     /// Atomically renames `from` to `to`, replacing an existing destination file if present.
+    ///
+    /// Under [`TornPolicy::PartialSectorReorder`], same-directory renames emit one atomic dentry op
+    /// (either `from` or `to` survives), whereas cross-directory renames decompose into independent
+    /// source-unlink and destination-create ops. Consequently, a power cut where only the source
+    /// directory flushes can yield a **model-only outcome** where neither name survives (stricter
+    /// than journaling filesystems that commit cross-directory renames in a single transaction).
     pub fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
         self.flush_external_clock_ops();
         let res = self.do_rename(from, to);
@@ -875,26 +1133,55 @@ impl SimFs {
                     "cannot overwrite directory with file",
                 ));
             }
+            if dst_ino == src_ino {
+                // POSIX rename(2): renaming two hard links referring to the same inode is a no-op.
+                return Ok(());
+            }
         }
 
+        let origin = self.active_op_idx();
         let now = self.clock.tick_internal_ns(1);
         let req_sync = self.cfg.require_parent_dir_sync;
         if src_parent == dst_parent {
             if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&src_parent).unwrap().kind {
                 d.live_entries.remove(src_leaf);
                 d.live_entries.insert(dst_leaf.to_owned(), src_ino);
-                d.record_dentry_mutation(req_sync);
+                d.record_dentry_op(
+                    req_sync,
+                    DirtyDentryOp::AtomicRename {
+                        origin_op: origin,
+                        sub_idx: 0,
+                        from: src_leaf.to_owned(),
+                        to: dst_leaf.to_owned(),
+                        target: src_ino,
+                    },
+                );
                 d.mtime_ns = now;
             }
         } else {
             if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&src_parent).unwrap().kind {
                 d.live_entries.remove(src_leaf);
-                d.record_dentry_mutation(req_sync);
+                d.record_dentry_op(
+                    req_sync,
+                    DirtyDentryOp::UnlinkEntry {
+                        origin_op: origin,
+                        sub_idx: 0,
+                        name: src_leaf.to_owned(),
+                    },
+                );
                 d.mtime_ns = now;
             }
             if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&dst_parent).unwrap().kind {
                 d.live_entries.insert(dst_leaf.to_owned(), src_ino);
-                d.record_dentry_mutation(req_sync);
+                d.record_dentry_op(
+                    req_sync,
+                    DirtyDentryOp::CreateEntry {
+                        origin_op: origin,
+                        sub_idx: 1,
+                        name: dst_leaf.to_owned(),
+                        target: src_ino,
+                    },
+                );
                 d.mtime_ns = now;
             }
         }
@@ -954,22 +1241,28 @@ impl SimFs {
                 "cannot unlink directory",
             ));
         }
+        let origin = self.active_op_idx();
         let now = self.clock.tick_internal_ns(1);
         let req_sync = self.cfg.require_parent_dir_sync;
         if let InodeKind::Dir(d) = &mut self.table.inodes.get_mut(&parent_id).unwrap().kind {
             d.live_entries.remove(leaf);
-            d.record_dentry_mutation(req_sync);
+            d.record_dentry_op(
+                req_sync,
+                DirtyDentryOp::UnlinkEntry {
+                    origin_op: origin,
+                    sub_idx: 0,
+                    name: leaf.to_owned(),
+                },
+            );
             d.mtime_ns = now;
         }
         let canon = normalize_rule_path(path);
         if let Some(ino) = self.table.inodes.get_mut(&target_id) {
             ino.nlink = ino.nlink.saturating_sub(1);
-            if ino.nlink == 0 {
-                for of in self.files.values_mut() {
-                    if of.inode == target_id && of.canon_path.as_deref() == Some(canon.as_str()) {
-                        of.canon_path = None;
-                    }
-                }
+        }
+        for of in self.files.values_mut() {
+            if of.inode == target_id && of.canon_path.as_deref() == Some(canon.as_str()) {
+                of.canon_path = None;
             }
         }
         self.table.maybe_reap(target_id);
@@ -1070,7 +1363,8 @@ impl SimFs {
                 true
             }
             OpKind::Crash { mask, .. } => {
-                let (post_table, _, _) = self.table.materialize_crash(mask);
+                let plan = self.build_pre_crash_plan();
+                let (post_table, _, _) = self.table.materialize_with_plan(&plan, mask);
                 self.table = post_table;
                 self.schedule = FaultSchedule::new();
                 self.next_fd = 1;
@@ -1078,35 +1372,43 @@ impl SimFs {
                 self.dirs.clear();
                 true
             }
+            OpKind::Link { src, dst } => self.do_link(src, dst).is_ok(),
+            OpKind::Fallocate {
+                fd,
+                mode,
+                offset,
+                len,
+            } => self.do_fallocate(*fd, *mode, *offset, *len).is_ok(),
+            OpKind::Ftruncate { fd, size } => self.do_ftruncate(*fd, *size).is_ok(),
         }
     }
 
     /// Forks a post-power-cut filesystem image without mutating live pre-crash state.
     pub fn crash_fork(&self, crash_seed: u64) -> (SimFs, CrashReceipt) {
-        let kinds = self.table.surviving_dirty_op_kinds();
-        let mask = TornSectorMask::sample_with_kinds(
+        let plan = self.build_pre_crash_plan();
+        let mask = plan.sample_mask(
             self.cfg.torn_policy,
             self.root_seed,
             crash_seed,
-            &kinds,
+            self.cfg.sector_size,
         );
-        self.crash_fork_with_mask(crash_seed, mask)
+        self.crash_fork_with_plan_and_mask(crash_seed, &plan, mask)
     }
 
     /// Read-only crash fork fast-path for `sweep_power_cuts` (avoids cloning pre-crash `OpRecord` payloads).
     pub(crate) fn crash_fork_readonly(
         &self,
         crash_seed: u64,
-        kinds: &[bool],
+        plan: &PreCrashPlan,
     ) -> (SimFs, CrashReceipt) {
-        let mask = TornSectorMask::sample_with_kinds(
+        let mask = plan.sample_mask(
             self.cfg.torn_policy,
             self.root_seed,
             crash_seed,
-            kinds,
+            self.cfg.sector_size,
         );
         let (post_table, reverted_dentries, landed_sector_ops) =
-            self.table.materialize_crash(&mask);
+            self.table.materialize_with_plan(plan, &mask);
         let post_fs = SimFs {
             cfg: self.cfg.clone(),
             root_seed: self.root_seed,
@@ -1123,7 +1425,7 @@ impl SimFs {
             crash_seed,
             mask,
             landed_sector_ops,
-            total_dirty_sector_ops: kinds.len(),
+            total_dirty_sector_ops: plan.total_dirty_ops(),
             reverted_dentries,
         };
         (post_fs, receipt)
@@ -1135,9 +1437,19 @@ impl SimFs {
         crash_seed: u64,
         mask: TornSectorMask,
     ) -> (SimFs, CrashReceipt) {
-        let total_dirty_sector_ops = self.table.surviving_dirty_op_count();
+        let plan = self.build_pre_crash_plan();
+        self.crash_fork_with_plan_and_mask(crash_seed, &plan, mask)
+    }
+
+    fn crash_fork_with_plan_and_mask(
+        &self,
+        crash_seed: u64,
+        plan: &PreCrashPlan,
+        mask: TornSectorMask,
+    ) -> (SimFs, CrashReceipt) {
+        let total_dirty_sector_ops = plan.total_dirty_ops();
         let (post_table, reverted_dentries, landed_sector_ops) =
-            self.table.materialize_crash(&mask);
+            self.table.materialize_with_plan(plan, &mask);
         let mut post_records = Vec::with_capacity(self.records.len() + 1);
         post_records.extend_from_slice(&self.records);
         for delta_ns in self.clock.peek_external_deltas() {
@@ -1234,6 +1546,45 @@ impl SimFs {
             InodeKind::Dir(d) => Ok(d.live_entries.keys().cloned().collect()),
             InodeKind::File(_) => Err(io::Error::new(ErrorKind::NotADirectory, "not a directory")),
         }
+    }
+
+    /// Returns the link count (`nlink`) of file or directory `path`.
+    ///
+    /// For directories, `nlink` equals `(2 if "/" else 1) + direct_subdir_count`, matching both
+    /// live state and post-crash recovery.
+    pub fn nlink(&self, path: &str) -> io::Result<u32> {
+        let segs = canonicalize_path(path)?;
+        let id = if segs.is_empty() {
+            ROOT_INODE
+        } else {
+            self.table.resolve(&segs)?
+        };
+        self.table
+            .inodes
+            .get(&id)
+            .map(|ino| ino.nlink)
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing inode"))
+    }
+
+    /// Returns the inode identifier of file or directory `path`.
+    pub fn inode_number(&self, path: &str) -> io::Result<u64> {
+        let segs = canonicalize_path(path)?;
+        let id = if segs.is_empty() {
+            ROOT_INODE
+        } else {
+            self.table.resolve(&segs)?
+        };
+        if self.table.inodes.contains_key(&id) {
+            Ok(id.0)
+        } else {
+            Err(io::Error::new(ErrorKind::NotFound, "missing inode"))
+        }
+    }
+
+    /// Returns total allocated sectors across all live and committed files (preallocated extents
+    /// and materialized sectors counted without double-counting).
+    pub fn allocated_sectors(&self) -> u64 {
+        self.table.allocated_sectors()
     }
 }
 

@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::fault::{FaultRule, FaultSchedule};
 use crate::geometry::{SectorSize, TornPolicy, TornSectorMask};
-use crate::{DirId, FileId, OpenOpts, SimConfig, SimFs};
+use crate::{DirId, FallocateMode, FileId, OpenOpts, SimConfig, SimFs};
 
 /// Maximum `record_count` accepted on untrusted `FVFS\x01` binary trace decode.
 pub const MAX_TRACE_RECORDS: u32 = 16_777_216;
@@ -135,6 +136,20 @@ pub enum OpKind {
     Crash {
         crash_seed: u64,
         mask: TornSectorMask,
+    },
+    Link {
+        src: String,
+        dst: String,
+    },
+    Fallocate {
+        fd: FileId,
+        mode: FallocateMode,
+        offset: u64,
+        len: u64,
+    },
+    Ftruncate {
+        fd: FileId,
+        size: u64,
     },
 }
 
@@ -320,11 +335,11 @@ impl OpTrace {
                     crash_seed = off;
                     match raw_fd {
                         0 if payload.is_empty() => crash_mask = None,
-                        1 => crash_mask = Some(decode_mask(payload)?),
+                        1 => crash_mask = Some(decode_mask(payload, sector_size)?),
                         _ => return Err(Error::TraceCorrupt),
                     }
                 }
-                _ => records.push(decode_frame(op_tag, raw_fd, off, payload)?),
+                _ => records.push(decode_frame(op_tag, raw_fd, off, payload, sector_size)?),
             }
         }
         if cur != body.len() {
@@ -369,6 +384,7 @@ fn encode_flags(cfg: &SimConfig) -> u16 {
         TornPolicy::AtomicSectorSubset => 0,
         TornPolicy::PrefixSectorsOnly => 1,
         TornPolicy::CorruptFinalTornSector(_) => 2,
+        TornPolicy::PartialSectorReorder => 3,
     };
     dir_bit | (policy_bits << 1)
 }
@@ -382,6 +398,7 @@ fn decode_flags(flags: u16) -> Result<(bool, TornPolicy), Error> {
         0 => TornPolicy::AtomicSectorSubset,
         1 => TornPolicy::PrefixSectorsOnly,
         2 => TornPolicy::CorruptFinalTornSector(0xFF),
+        3 => TornPolicy::PartialSectorReorder,
         _ => return Err(Error::TraceCorrupt),
     };
     Ok((req_dir, policy))
@@ -458,6 +475,32 @@ fn encode_frame(out: &mut Vec<u8>, rec: &OpRecord) -> Result<(), Error> {
             let pay = encode_mask(mask)?;
             write_raw_frame(out, pack_tag(0x0F, ok), 0, *crash_seed, &pay)
         }
+        OpKind::Link { src, dst } => {
+            let slen =
+                u32::try_from(src.len()).map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
+            let mut pay = Vec::with_capacity(4 + src.len() + dst.len());
+            pay.extend_from_slice(&slen.to_le_bytes());
+            pay.extend_from_slice(src.as_bytes());
+            pay.extend_from_slice(dst.as_bytes());
+            write_raw_frame(out, pack_tag(0x10, ok), 0, 0, &pay)
+        }
+        OpKind::Fallocate {
+            fd,
+            mode,
+            offset,
+            len,
+        } => {
+            let mut pay = [0u8; 9];
+            pay[0] = match mode {
+                FallocateMode::Allocate => 0,
+                FallocateMode::KeepSize => 1,
+            };
+            pay[1..9].copy_from_slice(&len.to_le_bytes());
+            write_raw_frame(out, pack_tag(0x11, ok), fd.0, *offset, &pay)
+        }
+        OpKind::Ftruncate { fd, size } => {
+            write_raw_frame(out, pack_tag(0x12, ok), fd.0, *size, &[])
+        }
     }
 }
 
@@ -467,7 +510,13 @@ fn decode_str(bytes: &[u8]) -> Result<String, Error> {
         .map_err(|_| Error::TraceCorrupt)
 }
 
-fn decode_frame(wire_tag: u8, id: u32, off: u64, payload: &[u8]) -> Result<OpRecord, Error> {
+fn decode_frame(
+    wire_tag: u8,
+    id: u32,
+    off: u64,
+    payload: &[u8],
+    sector_size: SectorSize,
+) -> Result<OpRecord, Error> {
     let (tag, expected_ok) = unpack_tag(wire_tag);
     let kind = match tag {
         0x01 => OpKind::CreateDir {
@@ -523,7 +572,38 @@ fn decode_frame(wire_tag: u8, id: u32, off: u64, payload: &[u8]) -> Result<OpRec
         },
         0x0F if id == 0 => OpKind::Crash {
             crash_seed: off,
-            mask: decode_mask(payload)?,
+            mask: decode_mask(payload, sector_size)?,
+        },
+        0x10 if id == 0 && off == 0 => {
+            if payload.len() < 4 {
+                return Err(Error::TraceCorrupt);
+            }
+            let slen = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+            if payload.len() - 4 < slen {
+                return Err(Error::TraceCorrupt);
+            }
+            OpKind::Link {
+                src: decode_str(&payload[4..4 + slen])?,
+                dst: decode_str(&payload[4 + slen..])?,
+            }
+        }
+        0x11 if payload.len() == 9 => {
+            let mode = match payload[0] {
+                0 => FallocateMode::Allocate,
+                1 => FallocateMode::KeepSize,
+                _ => return Err(Error::TraceCorrupt),
+            };
+            let len = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+            OpKind::Fallocate {
+                fd: FileId(id),
+                mode,
+                offset: off,
+                len,
+            }
+        }
+        0x12 if payload.is_empty() => OpKind::Ftruncate {
+            fd: FileId(id),
+            size: off,
         },
         _ => return Err(Error::TraceCorrupt),
     };
@@ -540,17 +620,26 @@ fn encode_mask(mask: &TornSectorMask) -> Result<Vec<u8>, Error> {
     let bit_len_u32 =
         u32::try_from(bits.len()).map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
     let byte_len = bits.len().div_ceil(8);
-    let mut out = Vec::with_capacity(10 + byte_len);
+    let partial_splits = mask.partial_splits();
+    let dir_prefixes = mask.dir_dentry_prefixes();
+    let has_ext = !partial_splits.is_empty() || !dir_prefixes.is_empty();
+    let ext_bytes = if has_ext {
+        4 + partial_splits.len() * 6 + 4 + dir_prefixes.len() * 12
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(10 + byte_len + ext_bytes);
     out.extend_from_slice(&bit_len_u32.to_le_bytes());
+    let ext_bit = if has_ext { 0x02u8 } else { 0x00u8 };
     match mask.corrupt_tail() {
         Some((idx, xor)) => {
             let idx_u32 = u32::try_from(idx).map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
-            out.push(1);
+            out.push(0x01 | ext_bit);
             out.extend_from_slice(&idx_u32.to_le_bytes());
             out.push(xor);
         }
         None => {
-            out.push(0);
+            out.push(ext_bit);
             out.extend_from_slice(&0u32.to_le_bytes());
             out.push(0);
         }
@@ -562,10 +651,29 @@ fn encode_mask(mask: &TornSectorMask) -> Result<Vec<u8>, Error> {
         }
     }
     out.extend_from_slice(&packed);
+    if has_ext {
+        let p_cnt = u32::try_from(partial_splits.len())
+            .map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
+        out.extend_from_slice(&p_cnt.to_le_bytes());
+        for (&slot, &split) in partial_splits {
+            let slot_u32 = u32::try_from(slot).map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
+            out.extend_from_slice(&slot_u32.to_le_bytes());
+            out.extend_from_slice(&split.to_le_bytes());
+        }
+        let d_cnt =
+            u32::try_from(dir_prefixes.len()).map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
+        out.extend_from_slice(&d_cnt.to_le_bytes());
+        for (&dir_ino, &prefix_len) in dir_prefixes {
+            let pref_u32 =
+                u32::try_from(prefix_len).map_err(|_| Error::RecordLimitExceeded(u32::MAX))?;
+            out.extend_from_slice(&dir_ino.to_le_bytes());
+            out.extend_from_slice(&pref_u32.to_le_bytes());
+        }
+    }
     Ok(out)
 }
 
-fn decode_mask(bytes: &[u8]) -> Result<TornSectorMask, Error> {
+fn decode_mask(bytes: &[u8], sector_size: SectorSize) -> Result<TornSectorMask, Error> {
     if bytes.len() < 10 {
         return Err(Error::TraceCorrupt);
     }
@@ -574,22 +682,107 @@ fn decode_mask(bytes: &[u8]) -> Result<TornSectorMask, Error> {
         return Err(Error::TraceCorrupt);
     }
     let tail_flag = bytes[4];
+    if (tail_flag & !0x03) != 0 {
+        return Err(Error::TraceCorrupt);
+    }
+    let has_tail = (tail_flag & 0x01) != 0;
+    let has_ext = (tail_flag & 0x02) != 0;
     let tail_idx = u32::from_le_bytes(bytes[5..9].try_into().unwrap()) as usize;
     let tail_xor = bytes[9];
     let want_bytes = bit_len.div_ceil(8);
-    if bytes.len() != 10 + want_bytes {
+    if bytes.len() < 10 + want_bytes {
+        return Err(Error::TraceCorrupt);
+    }
+    if !has_ext && bytes.len() != 10 + want_bytes {
         return Err(Error::TraceCorrupt);
     }
     let mut bits = vec![false; bit_len];
     for (i, slot) in bits.iter_mut().enumerate() {
         *slot = ((bytes[10 + i / 8] >> (i % 8)) & 1) != 0;
     }
-    let corrupt_tail = match tail_flag {
-        0 if tail_idx == 0 && tail_xor == 0 => None,
-        1 if tail_idx < bit_len && bits[tail_idx] && tail_xor != 0 => Some((tail_idx, tail_xor)),
-        _ => return Err(Error::TraceCorrupt),
+    let corrupt_tail = if has_tail {
+        if tail_idx < bit_len && bits[tail_idx] && tail_xor != 0 {
+            Some((tail_idx, tail_xor))
+        } else {
+            return Err(Error::TraceCorrupt);
+        }
+    } else if tail_idx == 0 && tail_xor == 0 {
+        None
+    } else {
+        return Err(Error::TraceCorrupt);
     };
-    Ok(TornSectorMask::new(bits, corrupt_tail))
+
+    let mut mask = TornSectorMask::new(bits, corrupt_tail);
+    if !has_ext {
+        return Ok(mask);
+    }
+
+    let sec_bytes = sector_size.bytes();
+    let mut cur = 10 + want_bytes;
+    if bytes.len().saturating_sub(cur) < 4 {
+        return Err(Error::TraceCorrupt);
+    }
+    let partial_count = u32::from_le_bytes(bytes[cur..cur + 4].try_into().unwrap()) as usize;
+    cur += 4;
+    if partial_count > (bytes.len() - cur) / 6 {
+        return Err(Error::TraceCorrupt);
+    }
+    let mut partial_splits = BTreeMap::new();
+    let mut prev_slot: Option<usize> = None;
+    for _ in 0..partial_count {
+        let slot = u32::from_le_bytes(bytes[cur..cur + 4].try_into().unwrap()) as usize;
+        let split = u16::from_le_bytes(bytes[cur + 4..cur + 6].try_into().unwrap());
+        cur += 6;
+        if slot >= bit_len || !mask.is_landed(slot) {
+            return Err(Error::TraceCorrupt);
+        }
+        if split == 0 || usize::from(split) >= sec_bytes {
+            return Err(Error::TraceCorrupt);
+        }
+        if let Some(prev) = prev_slot {
+            if slot <= prev {
+                return Err(Error::TraceCorrupt);
+            }
+        }
+        prev_slot = Some(slot);
+        partial_splits.insert(slot, split);
+    }
+
+    if bytes.len().saturating_sub(cur) < 4 {
+        return Err(Error::TraceCorrupt);
+    }
+    let dir_count = u32::from_le_bytes(bytes[cur..cur + 4].try_into().unwrap()) as usize;
+    cur += 4;
+    if dir_count > (bytes.len() - cur) / 12 {
+        return Err(Error::TraceCorrupt);
+    }
+    if partial_count == 0 && dir_count == 0 {
+        return Err(Error::TraceCorrupt);
+    }
+    let mut dir_prefixes = BTreeMap::new();
+    let mut prev_dir: Option<u64> = None;
+    for _ in 0..dir_count {
+        let dir_ino = u64::from_le_bytes(bytes[cur..cur + 8].try_into().unwrap());
+        let prefix_len = u32::from_le_bytes(bytes[cur + 8..cur + 12].try_into().unwrap()) as usize;
+        cur += 12;
+        if dir_ino == 0 || prefix_len == 0 {
+            return Err(Error::TraceCorrupt);
+        }
+        if let Some(prev) = prev_dir {
+            if dir_ino <= prev {
+                return Err(Error::TraceCorrupt);
+            }
+        }
+        prev_dir = Some(dir_ino);
+        dir_prefixes.insert(dir_ino, prefix_len);
+    }
+    if cur != bytes.len() {
+        return Err(Error::TraceCorrupt);
+    }
+    mask = mask
+        .with_partial_splits(partial_splits)
+        .with_dir_dentry_prefixes(dir_prefixes);
+    Ok(mask)
 }
 
 fn encode_schedule(sched: &FaultSchedule) -> Result<Vec<u8>, Error> {
