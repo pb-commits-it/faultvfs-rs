@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::Path;
 
 use crate::fault::{FaultRule, FaultSchedule};
+use crate::ftrace::FtraceDocument;
 use crate::geometry::{SectorSize, TornPolicy, TornSectorMask};
 use crate::{DirId, FallocateMode, FileId, OpenOpts, SimConfig, SimFs};
 
@@ -62,6 +64,8 @@ pub enum Error {
     RecordLimitExceeded(u32),
     /// Recorded operation violated expected outcome during replay.
     ReplayFailed(String),
+    /// Host file I/O failure while reading or writing a trace file.
+    Io(String),
 }
 
 impl fmt::Display for Error {
@@ -73,6 +77,7 @@ impl fmt::Display for Error {
                 write!(f, "FVFS record_count {n} exceeds limit {MAX_TRACE_RECORDS}")
             }
             Self::ReplayFailed(msg) => write!(f, "FVFS trace replay failed: {msg}"),
+            Self::Io(msg) => write!(f, "FVFS trace I/O error: {msg}"),
         }
     }
 }
@@ -375,6 +380,26 @@ impl OpTrace {
             fs.push_trace_record(rec.clone());
         }
         Ok(fs)
+    }
+
+    /// Encodes this trace into deterministic `ftrace.v1` JSONL with Castagnoli CRC-32C integrity.
+    pub fn to_ftrace_jsonl(&self) -> Result<String, Error> {
+        FtraceDocument::new(self.clone()).to_jsonl()
+    }
+
+    /// Decodes and CRC-32C-verifies a `ftrace.v1` JSONL string into an [`OpTrace`].
+    pub fn from_ftrace_jsonl(jsonl: &str) -> Result<Self, Error> {
+        Ok(FtraceDocument::from_jsonl(jsonl)?.trace)
+    }
+
+    /// Writes this trace to `path` as canonical `ftrace.v1` JSONL.
+    pub fn write_ftrace_file(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+        FtraceDocument::new(self.clone()).write_file(path)
+    }
+
+    /// Reads and verifies a `ftrace.v1` JSONL file from `path` with bounded streaming I/O.
+    pub fn read_ftrace_file(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Ok(FtraceDocument::read_file(path)?.trace)
     }
 }
 

@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::path::Path;
 
+use crate::ftrace::{FtraceDocument, MinimizedMeta};
 use crate::geometry::{TornPolicy, TornSectorMask};
 use crate::storage::DentryOriginKey;
 use crate::trace::{Error, OpKind, OpRecord, OpTrace};
@@ -18,6 +20,32 @@ pub struct MinimizedFailure {
     pub original_op_count: usize,
     pub original_landed_bits: usize,
     pub evaluations: usize,
+}
+
+impl MinimizedFailure {
+    /// Encodes this minimized failure (including `minimized_meta`) as canonical `ftrace.v1` JSONL.
+    pub fn to_ftrace_jsonl(&self) -> Result<String, Error> {
+        FtraceDocument::new(self.trace.clone())
+            .with_minimized_meta(MinimizedMeta {
+                failure_message: self.failure_message.clone(),
+                original_op_count: self.original_op_count,
+                original_landed_bits: self.original_landed_bits,
+                evaluations: self.evaluations,
+            })
+            .to_jsonl()
+    }
+
+    /// Writes this minimized failure (including `minimized_meta`) to `path` as `ftrace.v1` JSONL.
+    pub fn write_ftrace_file(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+        FtraceDocument::new(self.trace.clone())
+            .with_minimized_meta(MinimizedMeta {
+                failure_message: self.failure_message.clone(),
+                original_op_count: self.original_op_count,
+                original_landed_bits: self.original_landed_bits,
+                evaluations: self.evaluations,
+            })
+            .write_file(path)
+    }
 }
 
 /// Aggregate metrics from [`SimRunner::sweep_power_cuts`].

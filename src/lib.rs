@@ -2,7 +2,9 @@
 #![doc = include_str!("../README.md")]
 
 mod fault;
+mod ftrace;
 mod geometry;
+mod json_util;
 mod shrink;
 mod storage;
 mod trace;
@@ -14,6 +16,10 @@ use std::sync::Mutex;
 
 use crate::fault::{normalize_rule_path, WriteFaultAction};
 pub use crate::fault::{FaultRule, FaultSchedule};
+pub use crate::ftrace::{
+    replay_ftrace_file, replay_ftrace_jsonl, FtraceDocument, MinimizedMeta, ReplayLimits,
+    ReplayOutcome, MAX_FTRACE_FILE_BYTES, MAX_FTRACE_LINE_BYTES,
+};
 use crate::geometry::{canonicalize_path, split_parent};
 pub use crate::geometry::{SectorSize, SplitMix64, TornPolicy, TornSectorMask};
 pub use crate::shrink::{
@@ -1586,6 +1592,103 @@ impl SimFs {
     pub fn allocated_sectors(&self) -> u64 {
         self.table.allocated_sectors()
     }
+
+    /// Computes a deterministic canonical 64-bit digest of the entire live filesystem tree.
+    ///
+    /// Traverses from `/` in sorted canonical path order, assigning a deterministic canonical inode
+    /// ordinal (`0, 1, 2, ...`) on first encounter so hashes are independent of raw `InodeId` values,
+    /// consistent pre/post crash for identical trees, and collision-free across hard-link topologies.
+    pub fn state_hash(&self) -> u64 {
+        let mut h = mix_u64(0x6A09_E667_F3BC_C908, self.cfg.sector_size.bytes() as u64);
+        let mut ordinals: BTreeMap<InodeId, u64> = BTreeMap::new();
+        let mut next_ord = 0u64;
+        self.hash_node("/", ROOT_INODE, &mut ordinals, &mut next_ord, &mut h);
+        h
+    }
+
+    fn hash_node(
+        &self,
+        path: &str,
+        id: InodeId,
+        ordinals: &mut BTreeMap<InodeId, u64>,
+        next_ord: &mut u64,
+        h: &mut u64,
+    ) {
+        let Some(ino) = self.table.inodes.get(&id) else {
+            return;
+        };
+        let first_visit = !ordinals.contains_key(&id);
+        let ord = *ordinals.entry(id).or_insert_with(|| {
+            let assigned = *next_ord;
+            *next_ord = next_ord.wrapping_add(1);
+            assigned
+        });
+        let kind_tag: u64 = match &ino.kind {
+            InodeKind::Dir(_) => 1,
+            InodeKind::File(_) => 2,
+        };
+        *h = mix_bytes(*h, path.as_bytes());
+        *h = mix_u64(*h, kind_tag);
+        *h = mix_u64(*h, ord);
+        *h = mix_u64(*h, u64::from(ino.nlink));
+
+        match &ino.kind {
+            InodeKind::Dir(d) => {
+                *h = mix_u64(*h, d.live_entries.len() as u64);
+                for (name, &child_id) in &d.live_entries {
+                    let child_path = if path == "/" {
+                        format!("/{name}")
+                    } else {
+                        format!("{path}/{name}")
+                    };
+                    self.hash_node(&child_path, child_id, ordinals, next_ord, h);
+                }
+            }
+            InodeKind::File(f) => {
+                if first_visit {
+                    *h = mix_u64(*h, f.live_size);
+                    let mut ext_count = 0u64;
+                    for (s, e) in f.live_prealloc_extents.iter() {
+                        *h = mix_u64(*h, s);
+                        *h = mix_u64(*h, e);
+                        ext_count += 1;
+                    }
+                    *h = mix_u64(*h, ext_count);
+                    *h = mix_u64(*h, f.live_sectors.len() as u64);
+                    for (&sec_idx, sec_bytes) in &f.live_sectors {
+                        *h = mix_u64(*h, sec_idx);
+                        *h = mix_bytes(*h, sec_bytes);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn mix_u64(mut acc: u64, word: u64) -> u64 {
+    acc ^= word.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    acc = (acc ^ (acc >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    acc = (acc ^ (acc >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    acc ^ (acc >> 31)
+}
+
+#[inline]
+fn mix_bytes(mut acc: u64, bytes: &[u8]) -> u64 {
+    acc = mix_u64(acc, bytes.len() as u64);
+    acc = mix_u64(acc, u64::from(crc32c(bytes)));
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+        acc = mix_u64(acc, w);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        acc = mix_u64(acc, u64::from_le_bytes(tail));
+    }
+    acc
 }
 
 trait CopyOpenFile {
