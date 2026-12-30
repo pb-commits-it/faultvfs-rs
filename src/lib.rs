@@ -5,6 +5,7 @@ mod fault;
 mod ftrace;
 mod geometry;
 mod json_util;
+mod metrics;
 mod shrink;
 mod storage;
 mod trace;
@@ -22,12 +23,13 @@ pub use crate::ftrace::{
 };
 use crate::geometry::{canonicalize_path, split_parent};
 pub use crate::geometry::{SectorSize, SplitMix64, TornPolicy, TornSectorMask};
+pub use crate::metrics::{CampaignCollector, CrashCampaignSummary, WriteBarrierViolationClass};
 pub use crate::shrink::{
     shrink_failing_trace, try_shrink_failing_trace, ExplorationFailure, MinimizedFailure,
     ParallelConfig, SimRunner, SweepStats, MAX_PARALLEL_WORKERS,
 };
 use crate::storage::{
-    DentryOriginKey, DirInode, DirtyDentryOp, FileInode, InodeId, InodeKind, InodeTable,
+    DentryOriginKey, DirInode, DirtyDentryOp, DirtyOp, FileInode, InodeId, InodeKind, InodeTable,
     PreCrashPlan, ROOT_INODE,
 };
 pub use crate::trace::{
@@ -379,6 +381,18 @@ impl SimFs {
 
     pub(crate) fn all_dirty_origins(&self) -> BTreeSet<(usize, u32)> {
         self.table.all_dirty_origins()
+    }
+
+    pub(crate) fn has_pending_size_barrier(&self) -> bool {
+        self.table.inodes.values().any(|ino| match &ino.kind {
+            InodeKind::File(f) => f.dirty_queue.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    DirtyOp::MetadataSize { .. } | DirtyOp::TruncateStep { .. }
+                )
+            }),
+            InodeKind::Dir(_) => false,
+        })
     }
 
     fn check_write_eio(&self, canon_path: Option<&str>, range: (u64, u64)) -> io::Result<()> {

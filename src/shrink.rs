@@ -2,12 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use crate::ftrace::{FtraceDocument, MinimizedMeta};
 use crate::geometry::{TornPolicy, TornSectorMask};
+use crate::metrics::{CampaignCollector, CrashCampaignSummary, WriteBarrierViolationClass};
 use crate::storage::DentryOriginKey;
 use crate::trace::{Error, OpKind, OpRecord, OpTrace};
-use crate::{DirId, FileId, SimConfig, SimFs};
+use crate::{CrashReceipt, DirId, FileId, SimConfig, SimFs};
 
 /// Hard upper bound on parallel worker threads spawned by [`SimRunner`].
 pub const MAX_PARALLEL_WORKERS: usize = 256;
@@ -581,6 +583,397 @@ impl SimRunner {
             seeds_tested: winning_seed + 1,
             minimized: Box::new(minimized),
         })
+    }
+
+    /// Runs a multi-seed exploration campaign using default [`ParallelConfig`] and returns both
+    /// the exploration result and a deterministic [`CrashCampaignSummary`].
+    pub fn run_campaign<W, C>(
+        &self,
+        seeds: u64,
+        workload: W,
+        check: C,
+    ) -> (Result<(), ExplorationFailure>, CrashCampaignSummary)
+    where
+        W: Fn(&mut SimFs, u64) -> io::Result<()> + Sync,
+        C: Fn(&SimFs) -> Result<(), String> + Sync,
+    {
+        self.run_campaign_with_config(seeds, ParallelConfig::default(), workload, check)
+    }
+
+    /// Runs a multi-seed exploration campaign with explicit [`ParallelConfig`], measuring wall time
+    /// strictly outside [`SimFs`]/[`crate::SimClock`] and merging per-seed metrics deterministically.
+    pub fn run_campaign_with_config<W, C>(
+        &self,
+        seeds: u64,
+        pcfg: ParallelConfig,
+        workload: W,
+        check: C,
+    ) -> (Result<(), ExplorationFailure>, CrashCampaignSummary)
+    where
+        W: Fn(&mut SimFs, u64) -> io::Result<()> + Sync,
+        C: Fn(&SimFs) -> Result<(), String> + Sync,
+    {
+        let started = Instant::now();
+        if seeds == 0 {
+            let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            return (Ok(()), CampaignCollector::new().finish(elapsed_ns, 0));
+        }
+        let effective_workers = pcfg.effective_workers(seeds);
+        let chunk_size = pcfg.effective_chunk_size();
+
+        struct SeedMetric {
+            seed: u64,
+            state_hash: u64,
+            ops_executed: u64,
+            landed_sector_ops: usize,
+            reverted_dentries: usize,
+            failure_classes: Option<BTreeSet<WriteBarrierViolationClass>>,
+        }
+        enum CampaignCandidate {
+            WorkloadIoErr { trace: OpTrace, message: String },
+            CheckFailed { trace: OpTrace },
+        }
+
+        let next_seed = AtomicU64::new(0);
+        let min_failing_seed = AtomicU64::new(u64::MAX);
+        let workload_ref = &workload;
+        let check_ref = &check;
+        let cfg_ref = &self.cfg;
+
+        let run_worker = || -> (Vec<SeedMetric>, Option<(u64, CampaignCandidate)>) {
+            let mut local_metrics = Vec::new();
+            let mut best: Option<(u64, CampaignCandidate)> = None;
+            while let Some((start, end)) =
+                claim_seed_chunk(&next_seed, &min_failing_seed, seeds, chunk_size)
+            {
+                for seed in start..end {
+                    if seed >= min_failing_seed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut fs = SimFs::new(cfg_ref.clone(), seed);
+                    if let Err(e) = workload_ref(&mut fs, seed) {
+                        min_failing_seed.fetch_min(seed, Ordering::AcqRel);
+                        let ops_executed = fs.trace().records.len() as u64;
+                        let empty_receipt = CrashReceipt {
+                            crash_seed: seed,
+                            mask: TornSectorMask::new(Vec::new(), None),
+                            landed_sector_ops: 0,
+                            total_dirty_sector_ops: 0,
+                            reverted_dentries: 0,
+                        };
+                        let classes = WriteBarrierViolationClass::classify(
+                            &empty_receipt,
+                            fs.has_pending_size_barrier(),
+                            true,
+                        );
+                        local_metrics.push(SeedMetric {
+                            seed,
+                            state_hash: fs.state_hash(),
+                            ops_executed,
+                            landed_sector_ops: 0,
+                            reverted_dentries: 0,
+                            failure_classes: Some(classes),
+                        });
+                        let trace = fs.trace().with_crash_seed(seed);
+                        let message = format!("workload io error on seed {seed}: {e}");
+                        if best.as_ref().is_none_or(|(b, _)| seed < *b) {
+                            best =
+                                Some((seed, CampaignCandidate::WorkloadIoErr { trace, message }));
+                        }
+                        break;
+                    }
+                    let ops_executed = fs.trace().records.len() as u64;
+                    let has_size_barrier = fs.has_pending_size_barrier();
+                    let (crashed, receipt) = fs.crash_fork(seed);
+                    let state_hash = crashed.state_hash();
+                    let failed = check_ref(&crashed).is_err();
+                    let failure_classes = if failed {
+                        Some(WriteBarrierViolationClass::classify(
+                            &receipt,
+                            has_size_barrier,
+                            false,
+                        ))
+                    } else {
+                        None
+                    };
+                    local_metrics.push(SeedMetric {
+                        seed,
+                        state_hash,
+                        ops_executed,
+                        landed_sector_ops: receipt.landed_sector_ops,
+                        reverted_dentries: receipt.reverted_dentries,
+                        failure_classes,
+                    });
+                    if failed {
+                        min_failing_seed.fetch_min(seed, Ordering::AcqRel);
+                        let trace = fs.trace().with_crash_mask(seed, receipt.mask);
+                        if best.as_ref().is_none_or(|(b, _)| seed < *b) {
+                            best = Some((seed, CampaignCandidate::CheckFailed { trace }));
+                        }
+                        break;
+                    }
+                }
+            }
+            (local_metrics, best)
+        };
+
+        type CampaignWorkerResult = (Vec<SeedMetric>, Option<(u64, CampaignCandidate)>);
+        let mut worker_results: Vec<CampaignWorkerResult> =
+            (0..effective_workers).map(|_| (Vec::new(), None)).collect();
+        if effective_workers == 1 {
+            worker_results[0] = run_worker();
+        } else {
+            std::thread::scope(|scope| {
+                let (main_slot, helper_slots) = worker_results.split_first_mut().unwrap();
+                let mut handles = Vec::with_capacity(helper_slots.len());
+                for (idx, slot) in helper_slots.iter_mut().enumerate() {
+                    let spawn_res = std::thread::Builder::new()
+                        .name(format!("faultvfs-c{}", idx + 1))
+                        .spawn_scoped(scope, || {
+                            *slot = run_worker();
+                        });
+                    if let Ok(h) = spawn_res {
+                        handles.push(h);
+                    }
+                }
+                *main_slot = run_worker();
+                for h in handles {
+                    let _ = h.join();
+                }
+            });
+        }
+
+        let winning_seed = min_failing_seed.load(Ordering::Acquire);
+        let mut collector = CampaignCollector::new();
+        let mut winner: Option<CampaignCandidate> = None;
+        for (metrics, cand) in worker_results {
+            for m in metrics {
+                if m.seed <= winning_seed {
+                    collector.record_seed(
+                        m.state_hash,
+                        m.ops_executed,
+                        m.landed_sector_ops,
+                        m.reverted_dentries,
+                    );
+                    if let Some(classes) = m.failure_classes {
+                        collector.record_failure(&classes);
+                    }
+                }
+            }
+            if let Some((s, c)) = cand {
+                if s == winning_seed {
+                    winner = Some(c);
+                }
+            }
+        }
+
+        let res = if winning_seed == u64::MAX {
+            Ok(())
+        } else {
+            match winner.expect("winning campaign candidate must exist") {
+                CampaignCandidate::WorkloadIoErr { trace, message } => {
+                    let orig_ops = trace.records.len();
+                    collector.record_minimized(orig_ops, orig_ops);
+                    Err(ExplorationFailure {
+                        failing_seed: winning_seed,
+                        seeds_tested: winning_seed + 1,
+                        minimized: Box::new(MinimizedFailure {
+                            ops: trace.records.clone(),
+                            trace,
+                            crash_seed: winning_seed,
+                            mask: TornSectorMask::new(Vec::new(), None),
+                            failure_message: message,
+                            original_op_count: orig_ops,
+                            original_landed_bits: 0,
+                            evaluations: 1,
+                        }),
+                    })
+                }
+                CampaignCandidate::CheckFailed { trace } => {
+                    let minimized = shrink_failing_trace(&trace, check_ref);
+                    collector.record_minimized(minimized.original_op_count, minimized.ops.len());
+                    Err(ExplorationFailure {
+                        failing_seed: winning_seed,
+                        seeds_tested: winning_seed + 1,
+                        minimized: Box::new(minimized),
+                    })
+                }
+            }
+        };
+
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        (res, collector.finish(elapsed_ns, effective_workers))
+    }
+
+    /// Sweeps `cuts` seeded power cuts from `pre_crash_fs` using default [`ParallelConfig`] and
+    /// returns both the sweep result and a deterministic [`CrashCampaignSummary`].
+    pub fn sweep_power_cuts_with_summary<C>(
+        &self,
+        pre_crash_fs: &SimFs,
+        cuts: u64,
+        check: C,
+    ) -> (Result<SweepStats, ExplorationFailure>, CrashCampaignSummary)
+    where
+        C: Fn(&SimFs, u64) -> Result<(), String> + Sync,
+    {
+        self.sweep_power_cuts_with_summary_config(
+            pre_crash_fs,
+            cuts,
+            ParallelConfig::default(),
+            check,
+        )
+    }
+
+    /// Sweeps `cuts` seeded power cuts with explicit [`ParallelConfig`], returning deterministic
+    /// coverage metrics invariant across worker counts.
+    pub fn sweep_power_cuts_with_summary_config<C>(
+        &self,
+        pre_crash_fs: &SimFs,
+        cuts: u64,
+        pcfg: ParallelConfig,
+        check: C,
+    ) -> (Result<SweepStats, ExplorationFailure>, CrashCampaignSummary)
+    where
+        C: Fn(&SimFs, u64) -> Result<(), String> + Sync,
+    {
+        let started = Instant::now();
+        if cuts == 0 {
+            let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            return (
+                Ok(SweepStats::default()),
+                CampaignCollector::new().finish(elapsed_ns, 0),
+            );
+        }
+        let effective_workers = pcfg.effective_workers(cuts);
+        let chunk_size = pcfg.effective_chunk_size();
+        let plan = pre_crash_fs.build_pre_crash_plan();
+        let plan_ref = &plan;
+        let check_ref = &check;
+        let has_size_barrier = pre_crash_fs.has_pending_size_barrier();
+        let ops_per_cut = (pre_crash_fs.trace().records.len() as u64).max(1);
+
+        struct CutMetric {
+            seed: u64,
+            state_hash: u64,
+            landed_sector_ops: usize,
+            reverted_dentries: usize,
+            failure_classes: Option<BTreeSet<WriteBarrierViolationClass>>,
+        }
+
+        let next_seed = AtomicU64::new(0);
+        let min_failing_seed = AtomicU64::new(u64::MAX);
+
+        let run_worker = || -> (Vec<CutMetric>, Option<(u64, TornSectorMask)>) {
+            let mut local_metrics = Vec::new();
+            let mut best: Option<(u64, TornSectorMask)> = None;
+            while let Some((start, end)) =
+                claim_seed_chunk(&next_seed, &min_failing_seed, cuts, chunk_size)
+            {
+                for seed in start..end {
+                    if seed >= min_failing_seed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let (crashed, receipt) = pre_crash_fs.crash_fork_readonly(seed, plan_ref);
+                    let state_hash = crashed.state_hash();
+                    let failed = check_ref(&crashed, seed).is_err();
+                    let failure_classes = if failed {
+                        Some(WriteBarrierViolationClass::classify(
+                            &receipt,
+                            has_size_barrier,
+                            false,
+                        ))
+                    } else {
+                        None
+                    };
+                    local_metrics.push(CutMetric {
+                        seed,
+                        state_hash,
+                        landed_sector_ops: receipt.landed_sector_ops,
+                        reverted_dentries: receipt.reverted_dentries,
+                        failure_classes,
+                    });
+                    if failed {
+                        min_failing_seed.fetch_min(seed, Ordering::AcqRel);
+                        if best.as_ref().is_none_or(|(b, _)| seed < *b) {
+                            best = Some((seed, receipt.mask));
+                        }
+                        break;
+                    }
+                }
+            }
+            (local_metrics, best)
+        };
+
+        type SweepWorkerResult = (Vec<CutMetric>, Option<(u64, TornSectorMask)>);
+        let mut worker_results: Vec<SweepWorkerResult> =
+            (0..effective_workers).map(|_| (Vec::new(), None)).collect();
+        if effective_workers == 1 {
+            worker_results[0] = run_worker();
+        } else {
+            std::thread::scope(|scope| {
+                let (main_slot, helper_slots) = worker_results.split_first_mut().unwrap();
+                let mut handles = Vec::with_capacity(helper_slots.len());
+                for (idx, slot) in helper_slots.iter_mut().enumerate() {
+                    let spawn_res = std::thread::Builder::new()
+                        .name(format!("faultvfs-s{}", idx + 1))
+                        .spawn_scoped(scope, || {
+                            *slot = run_worker();
+                        });
+                    if let Ok(h) = spawn_res {
+                        handles.push(h);
+                    }
+                }
+                *main_slot = run_worker();
+                for h in handles {
+                    let _ = h.join();
+                }
+            });
+        }
+
+        let winning_seed = min_failing_seed.load(Ordering::Acquire);
+        let mut collector = CampaignCollector::new();
+        let mut stats = SweepStats::default();
+        let mut win_mask: Option<TornSectorMask> = None;
+        for (metrics, cand) in worker_results {
+            for m in metrics {
+                if m.seed <= winning_seed {
+                    collector.record_seed(
+                        m.state_hash,
+                        ops_per_cut,
+                        m.landed_sector_ops,
+                        m.reverted_dentries,
+                    );
+                    stats.cuts += 1;
+                    stats.total_landed_sector_ops += m.landed_sector_ops as u64;
+                    stats.total_reverted_dentries += m.reverted_dentries as u64;
+                    if let Some(classes) = m.failure_classes {
+                        collector.record_failure(&classes);
+                    }
+                }
+            }
+            if let Some((s, mask)) = cand {
+                if s == winning_seed {
+                    win_mask = Some(mask);
+                }
+            }
+        }
+
+        let res = if winning_seed == u64::MAX {
+            Ok(stats)
+        } else {
+            let mask = win_mask.expect("winning sweep mask must exist");
+            let full_trace = pre_crash_fs.trace().with_crash_mask(winning_seed, mask);
+            let minimized = shrink_failing_trace(&full_trace, |cand| check_ref(cand, winning_seed));
+            collector.record_minimized(minimized.original_op_count, minimized.ops.len());
+            Err(ExplorationFailure {
+                failing_seed: winning_seed,
+                seeds_tested: winning_seed + 1,
+                minimized: Box::new(minimized),
+            })
+        };
+
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        (res, collector.finish(elapsed_ns, effective_workers))
     }
 }
 
