@@ -1,12 +1,70 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ftrace::{FtraceDocument, MinimizedMeta};
 use crate::geometry::{TornPolicy, TornSectorMask};
 use crate::storage::DentryOriginKey;
 use crate::trace::{Error, OpKind, OpRecord, OpTrace};
 use crate::{DirId, FileId, SimConfig, SimFs};
+
+/// Hard upper bound on parallel worker threads spawned by [`SimRunner`].
+pub const MAX_PARALLEL_WORKERS: usize = 256;
+
+/// Configuration for deterministic parallel multi-seed exploration on [`SimRunner`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ParallelConfig {
+    /// Requested worker count (clamped to `1..=MAX_PARALLEL_WORKERS` and `<= seeds`).
+    pub workers: usize,
+    /// Seeds claimed per atomic CAS chunk (clamped to `>= 1`).
+    pub chunk_size: u64,
+}
+
+impl Default for ParallelConfig {
+    fn default() -> Self {
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, MAX_PARALLEL_WORKERS);
+        Self {
+            workers,
+            chunk_size: 16,
+        }
+    }
+}
+
+impl ParallelConfig {
+    /// Sets the requested worker thread count (clamped to `1..=MAX_PARALLEL_WORKERS`).
+    pub const fn with_workers(mut self, workers: usize) -> Self {
+        self.workers = if workers == 0 {
+            1
+        } else if workers > MAX_PARALLEL_WORKERS {
+            MAX_PARALLEL_WORKERS
+        } else {
+            workers
+        };
+        self
+    }
+
+    /// Sets the atomic seed claim chunk size (clamped to `>= 1`).
+    pub const fn with_chunk_size(mut self, chunk_size: u64) -> Self {
+        self.chunk_size = if chunk_size == 0 { 1 } else { chunk_size };
+        self
+    }
+
+    #[inline]
+    pub(crate) fn effective_workers(self, seeds: u64) -> usize {
+        let capped = self.workers.clamp(1, MAX_PARALLEL_WORKERS);
+        usize::try_from(seeds).map_or(capped, |s| capped.min(s))
+    }
+
+    #[inline]
+    pub(crate) fn effective_chunk_size(self) -> u64 {
+        self.chunk_size.max(1)
+    }
+}
 
 /// Minimized crash trace and sector-tear bitmask produced by [`shrink_failing_trace`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,6 +259,353 @@ impl SimRunner {
             }
         }
         Ok(stats)
+    }
+
+    /// Deterministically explores `0..seeds` across `workers` threads using `std::thread::scope`.
+    ///
+    /// Guarantees bit-for-bit identical lowest `failing_seed`, `seeds_tested`, and `minimized` output
+    /// regardless of `workers` or thread scheduling.
+    pub fn explore_parallel<W, C>(
+        &self,
+        seeds: u64,
+        workers: usize,
+        workload: W,
+        check: C,
+    ) -> Result<(), ExplorationFailure>
+    where
+        W: Fn(&mut SimFs, u64) -> io::Result<()> + Sync,
+        C: Fn(&SimFs) -> Result<(), String> + Sync,
+    {
+        let pcfg = ParallelConfig::default().with_workers(workers);
+        self.explore_parallel_with_config(seeds, pcfg, workload, check)
+    }
+
+    /// Parallel [`Self::explore`] with explicit [`ParallelConfig`].
+    pub fn explore_parallel_with_config<W, C>(
+        &self,
+        seeds: u64,
+        pcfg: ParallelConfig,
+        workload: W,
+        check: C,
+    ) -> Result<(), ExplorationFailure>
+    where
+        W: Fn(&mut SimFs, u64) -> io::Result<()> + Sync,
+        C: Fn(&SimFs) -> Result<(), String> + Sync,
+    {
+        self.explore_stateful_parallel_inner(seeds, pcfg, true, &workload, |_: &(), fs: &SimFs| {
+            check(fs)
+        })
+    }
+
+    /// Deterministically explores stateful workloads across `workers` threads using `std::thread::scope`.
+    pub fn explore_stateful_parallel<S, W, C>(
+        &self,
+        seeds: u64,
+        workers: usize,
+        workload: W,
+        check: C,
+    ) -> Result<(), ExplorationFailure>
+    where
+        S: Send,
+        W: Fn(&mut SimFs, u64) -> io::Result<S> + Sync,
+        C: Fn(&S, &SimFs) -> Result<(), String> + Sync,
+    {
+        let pcfg = ParallelConfig::default().with_workers(workers);
+        self.explore_stateful_parallel_with_config(seeds, pcfg, workload, check)
+    }
+
+    /// Parallel [`Self::explore_stateful`] with explicit [`ParallelConfig`].
+    pub fn explore_stateful_parallel_with_config<S, W, C>(
+        &self,
+        seeds: u64,
+        pcfg: ParallelConfig,
+        workload: W,
+        check: C,
+    ) -> Result<(), ExplorationFailure>
+    where
+        S: Send,
+        W: Fn(&mut SimFs, u64) -> io::Result<S> + Sync,
+        C: Fn(&S, &SimFs) -> Result<(), String> + Sync,
+    {
+        self.explore_stateful_parallel_inner(seeds, pcfg, false, &workload, check)
+    }
+
+    fn explore_stateful_parallel_inner<S, W, C>(
+        &self,
+        seeds: u64,
+        pcfg: ParallelConfig,
+        include_seed_in_io_err: bool,
+        workload: &W,
+        check: C,
+    ) -> Result<(), ExplorationFailure>
+    where
+        S: Send,
+        W: Fn(&mut SimFs, u64) -> io::Result<S> + Sync,
+        C: Fn(&S, &SimFs) -> Result<(), String> + Sync,
+    {
+        if seeds == 0 {
+            return Ok(());
+        }
+        let effective_workers = pcfg.effective_workers(seeds);
+        let chunk_size = pcfg.effective_chunk_size();
+
+        enum ExploreCandidate<S> {
+            WorkloadIoErr { trace: OpTrace, message: String },
+            CheckFailed { trace: OpTrace, state: S },
+        }
+
+        let next_seed = AtomicU64::new(0);
+        let min_failing_seed = AtomicU64::new(u64::MAX);
+        let check_ref = &check;
+        let cfg_ref = &self.cfg;
+
+        let run_worker = || -> Option<(u64, ExploreCandidate<S>)> {
+            let mut best: Option<(u64, ExploreCandidate<S>)> = None;
+            while let Some((start, end)) =
+                claim_seed_chunk(&next_seed, &min_failing_seed, seeds, chunk_size)
+            {
+                for seed in start..end {
+                    if seed >= min_failing_seed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut fs = SimFs::new(cfg_ref.clone(), seed);
+                    let state = match workload(&mut fs, seed) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            min_failing_seed.fetch_min(seed, Ordering::AcqRel);
+                            let trace = fs.trace().with_crash_seed(seed);
+                            let message = if include_seed_in_io_err {
+                                format!("workload io error on seed {seed}: {e}")
+                            } else {
+                                format!("workload io error: {e}")
+                            };
+                            if best.as_ref().is_none_or(|(b, _)| seed < *b) {
+                                best = Some((
+                                    seed,
+                                    ExploreCandidate::WorkloadIoErr { trace, message },
+                                ));
+                            }
+                            break;
+                        }
+                    };
+                    let (crashed, receipt) = fs.crash_fork(seed);
+                    if check_ref(&state, &crashed).is_err() {
+                        min_failing_seed.fetch_min(seed, Ordering::AcqRel);
+                        let trace = fs.trace().with_crash_mask(seed, receipt.mask);
+                        if best.as_ref().is_none_or(|(b, _)| seed < *b) {
+                            best = Some((seed, ExploreCandidate::CheckFailed { trace, state }));
+                        }
+                        break;
+                    }
+                }
+            }
+            best
+        };
+
+        let mut worker_results: Vec<Option<(u64, ExploreCandidate<S>)>> =
+            (0..effective_workers).map(|_| None).collect();
+        if effective_workers == 1 {
+            worker_results[0] = run_worker();
+        } else {
+            std::thread::scope(|scope| {
+                let (main_slot, helper_slots) = worker_results.split_first_mut().unwrap();
+                let mut handles = Vec::with_capacity(helper_slots.len());
+                for (idx, slot) in helper_slots.iter_mut().enumerate() {
+                    let spawn_res = std::thread::Builder::new()
+                        .name(format!("faultvfs-w{}", idx + 1))
+                        .spawn_scoped(scope, || {
+                            *slot = run_worker();
+                        });
+                    if let Ok(h) = spawn_res {
+                        handles.push(h);
+                    }
+                }
+                *main_slot = run_worker();
+                for h in handles {
+                    let _ = h.join();
+                }
+            });
+        }
+
+        let winning_seed = min_failing_seed.load(Ordering::Acquire);
+        if winning_seed == u64::MAX {
+            return Ok(());
+        }
+        let (_, winner) = worker_results
+            .into_iter()
+            .flatten()
+            .find(|(s, _)| *s == winning_seed)
+            .expect("winning failing seed candidate must exist");
+        match winner {
+            ExploreCandidate::WorkloadIoErr { trace, message } => {
+                let orig_ops = trace.records.len();
+                Err(ExplorationFailure {
+                    failing_seed: winning_seed,
+                    seeds_tested: winning_seed + 1,
+                    minimized: Box::new(MinimizedFailure {
+                        ops: trace.records.clone(),
+                        trace,
+                        crash_seed: winning_seed,
+                        mask: TornSectorMask::new(Vec::new(), None),
+                        failure_message: message,
+                        original_op_count: orig_ops,
+                        original_landed_bits: 0,
+                        evaluations: 1,
+                    }),
+                })
+            }
+            ExploreCandidate::CheckFailed { trace, state } => {
+                let minimized = shrink_failing_trace(&trace, |cand| check_ref(&state, cand));
+                Err(ExplorationFailure {
+                    failing_seed: winning_seed,
+                    seeds_tested: winning_seed + 1,
+                    minimized: Box::new(minimized),
+                })
+            }
+        }
+    }
+
+    /// Forks `cuts` seeded power cuts from a prepared pre-crash [`SimFs`] across `workers` threads.
+    ///
+    /// Precomputes [`crate::storage::PreCrashPlan`] once and shares `&SimFs` read-only with zero lock contention.
+    pub fn sweep_power_cuts_parallel<C>(
+        &self,
+        pre_crash_fs: &SimFs,
+        cuts: u64,
+        workers: usize,
+        check: C,
+    ) -> Result<SweepStats, ExplorationFailure>
+    where
+        C: Fn(&SimFs, u64) -> Result<(), String> + Sync,
+    {
+        let pcfg = ParallelConfig::default().with_workers(workers);
+        self.sweep_power_cuts_parallel_with_config(pre_crash_fs, cuts, pcfg, check)
+    }
+
+    /// Parallel [`Self::sweep_power_cuts`] with explicit [`ParallelConfig`].
+    pub fn sweep_power_cuts_parallel_with_config<C>(
+        &self,
+        pre_crash_fs: &SimFs,
+        cuts: u64,
+        pcfg: ParallelConfig,
+        check: C,
+    ) -> Result<SweepStats, ExplorationFailure>
+    where
+        C: Fn(&SimFs, u64) -> Result<(), String> + Sync,
+    {
+        if cuts == 0 {
+            return Ok(SweepStats::default());
+        }
+        let effective_workers = pcfg.effective_workers(cuts);
+        let chunk_size = pcfg.effective_chunk_size();
+        let plan = pre_crash_fs.build_pre_crash_plan();
+        let plan_ref = &plan;
+        let check_ref = &check;
+
+        let next_seed = AtomicU64::new(0);
+        let min_failing_seed = AtomicU64::new(u64::MAX);
+
+        let run_worker = || -> (SweepStats, Option<(u64, TornSectorMask)>) {
+            let mut local_stats = SweepStats::default();
+            let mut best: Option<(u64, TornSectorMask)> = None;
+            while let Some((start, end)) =
+                claim_seed_chunk(&next_seed, &min_failing_seed, cuts, chunk_size)
+            {
+                for seed in start..end {
+                    if seed >= min_failing_seed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let (crashed, receipt) = pre_crash_fs.crash_fork_readonly(seed, plan_ref);
+                    local_stats.cuts += 1;
+                    local_stats.total_landed_sector_ops += receipt.landed_sector_ops as u64;
+                    local_stats.total_reverted_dentries += receipt.reverted_dentries as u64;
+                    if check_ref(&crashed, seed).is_err() {
+                        min_failing_seed.fetch_min(seed, Ordering::AcqRel);
+                        if best.as_ref().is_none_or(|(b, _)| seed < *b) {
+                            best = Some((seed, receipt.mask));
+                        }
+                        break;
+                    }
+                }
+            }
+            (local_stats, best)
+        };
+
+        let mut worker_results: Vec<(SweepStats, Option<(u64, TornSectorMask)>)> = (0
+            ..effective_workers)
+            .map(|_| (SweepStats::default(), None))
+            .collect();
+        if effective_workers == 1 {
+            worker_results[0] = run_worker();
+        } else {
+            std::thread::scope(|scope| {
+                let (main_slot, helper_slots) = worker_results.split_first_mut().unwrap();
+                let mut handles = Vec::with_capacity(helper_slots.len());
+                for (idx, slot) in helper_slots.iter_mut().enumerate() {
+                    let spawn_res = std::thread::Builder::new()
+                        .name(format!("faultvfs-w{}", idx + 1))
+                        .spawn_scoped(scope, || {
+                            *slot = run_worker();
+                        });
+                    if let Ok(h) = spawn_res {
+                        handles.push(h);
+                    }
+                }
+                *main_slot = run_worker();
+                for h in handles {
+                    let _ = h.join();
+                }
+            });
+        }
+
+        let winning_seed = min_failing_seed.load(Ordering::Acquire);
+        if winning_seed == u64::MAX {
+            let mut total = SweepStats::default();
+            for (st, _) in worker_results {
+                total.cuts += st.cuts;
+                total.total_landed_sector_ops += st.total_landed_sector_ops;
+                total.total_reverted_dentries += st.total_reverted_dentries;
+            }
+            return Ok(total);
+        }
+
+        let (_, win_mask) = worker_results
+            .into_iter()
+            .filter_map(|(_, b)| b)
+            .find(|(s, _)| *s == winning_seed)
+            .expect("winning sweep failure candidate must exist");
+        let full_trace = pre_crash_fs.trace().with_crash_mask(winning_seed, win_mask);
+        let minimized = shrink_failing_trace(&full_trace, |cand| check_ref(cand, winning_seed));
+        Err(ExplorationFailure {
+            failing_seed: winning_seed,
+            seeds_tested: winning_seed + 1,
+            minimized: Box::new(minimized),
+        })
+    }
+}
+
+/// Overflow-safe CAS chunk claimer bounded by `seeds` and `min_failing_seed`.
+pub(crate) fn claim_seed_chunk(
+    next_seed: &AtomicU64,
+    min_failing_seed: &AtomicU64,
+    seeds: u64,
+    chunk_size: u64,
+) -> Option<(u64, u64)> {
+    let eff_chunk = chunk_size.max(1);
+    let mut cur = next_seed.load(Ordering::Relaxed);
+    loop {
+        let bound = min_failing_seed.load(Ordering::Acquire);
+        if cur >= seeds || cur >= bound {
+            return None;
+        }
+        let end = cur.saturating_add(eff_chunk).min(seeds).min(bound);
+        if end <= cur {
+            return None;
+        }
+        match next_seed.compare_exchange_weak(cur, end, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some((cur, end)),
+            Err(actual) => cur = actual,
+        }
     }
 }
 

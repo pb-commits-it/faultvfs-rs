@@ -24,7 +24,7 @@ use crate::geometry::{canonicalize_path, split_parent};
 pub use crate::geometry::{SectorSize, SplitMix64, TornPolicy, TornSectorMask};
 pub use crate::shrink::{
     shrink_failing_trace, try_shrink_failing_trace, ExplorationFailure, MinimizedFailure,
-    SimRunner, SweepStats,
+    ParallelConfig, SimRunner, SweepStats, MAX_PARALLEL_WORKERS,
 };
 use crate::storage::{
     DentryOriginKey, DirInode, DirtyDentryOp, FileInode, InodeId, InodeKind, InodeTable,
