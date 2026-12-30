@@ -1416,8 +1416,8 @@ fn test_ddmin_bench_trace_len_matches_readme_and_plates() {
             .map(|n| n.text)
             .collect();
         let joined = visible.join("\n");
-        let want_panel1 = format!("ddmin: {expected_ops} -> 3 ops in 1.25 ms");
-        let want_panel3 = format!("ddmin {expected_ops}-op shrink: 1.25 ms");
+        let want_panel1 = format!("ddmin: {expected_ops} -> 3 ops in 1.89 ms");
+        let want_panel3 = format!("ddmin {expected_ops}-op shrink: 1.89 ms");
         assert!(
             joined.contains(&want_panel1),
             "{rel_svg}: missing updated Panel 1 label {want_panel1:?}"
@@ -1447,13 +1447,13 @@ fn test_readme_separates_timed_ddmin_benchmark_from_trophy_case() {
         .collect();
 
     for sentence in &prose {
-        if sentence.contains("1.25 ms") {
+        if sentence.contains("1.89 ms") {
             assert!(
                 !sentence.contains("1 dirty-sector")
                     && !sentence.contains("3–5")
                     && !sentence.contains("3-5")
                     && !sentence.contains("19-op"),
-                "README prose conflates timed 1.25 ms benchmark with trophy case in one sentence: {sentence:?}"
+                "README prose conflates timed 1.89 ms benchmark with trophy case in one sentence: {sentence:?}"
             );
         }
     }
@@ -1463,11 +1463,11 @@ fn test_readme_separates_timed_ddmin_benchmark_from_trophy_case() {
             && s.contains("571-op")
             && s.contains("3 ops")
             && s.contains("0 dirty-sector")
-            && s.contains("1.25 ms")
+            && s.contains("1.89 ms")
     });
     assert!(
         has_timed_ddmin_sentence,
-        "README must include a dedicated prose sentence for the timed 571-op -> 3 ops (0 dirty-sector, 1.25 ms) ddmin benchmark"
+        "README must include a dedicated prose sentence for the timed 571-op -> 3 ops (0 dirty-sector, 1.89 ms) ddmin benchmark"
     );
 
     let has_trophy_sentence = prose.iter().any(|s| {
@@ -1475,7 +1475,7 @@ fn test_readme_separates_timed_ddmin_benchmark_from_trophy_case() {
             && s.contains("19-op")
             && s.contains("5 ops")
             && s.contains("1 dirty-sector")
-            && !s.contains("1.25 ms")
+            && !s.contains("1.89 ms")
     });
     assert!(
         has_trophy_sentence,
